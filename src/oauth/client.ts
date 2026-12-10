@@ -4,7 +4,7 @@ import { Buffer } from 'node:buffer'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import { dirname } from 'node:path'
-import { Deferred, Effect, Schema } from 'effect'
+import { Clock, Deferred, Effect, Schema } from 'effect'
 import { CliError, hasCode } from '../errors'
 import { Files, Http, Terminal } from '../services'
 import { oauthPage } from './page'
@@ -74,7 +74,7 @@ const tokenData = Effect.fn('oauth.tokenData')(function* (data: unknown, require
   return {
     access_token: token.access_token,
     refresh_token: token.refresh_token,
-    expires_at: Date.now() + token.expires_in * 1000,
+    expires_at: (yield* Clock.currentTimeMillis) + token.expires_in * 1000,
     scopes,
   } satisfies TokenData
 })
@@ -137,7 +137,10 @@ export const login = (options: LoginOptions = {}) => Effect.scoped(Effect.gen(fu
   yield* Effect.callback<void, CliError>((resume) => {
     const onError = (cause: Error) => resume(Effect.fail(new CliError('Cannot start the Inalia OAuth callback server.', 'connection', cause)))
     server.once('error', onError)
-    server.listen(0, '127.0.0.1', () => resume(Effect.void))
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', onError)
+      resume(Effect.void)
+    })
     return Effect.sync(() => server.removeListener('error', onError))
   })
   // The timer is scoped too: registration failures and interruption cancel it.
@@ -204,11 +207,11 @@ export const withCredentialLock = <A, E, R>(endpoint: string, action: Effect.Eff
 export const accessToken = Effect.fn('oauth.accessToken')(function* (endpoint: string) {
   endpoint = yield* endpointEffect(endpoint)
   const credentials = yield* readCredentials(endpoint)
-  if (credentials.expires_at > Date.now() + 60000)
+  if (credentials.expires_at > (yield* Clock.currentTimeMillis) + 60000)
     return credentials.access_token
   return yield* withCredentialLock(endpoint, Effect.gen(function* () {
     const current = yield* readCredentials(endpoint)
-    if (current.expires_at > Date.now() + 60000)
+    if (current.expires_at > (yield* Clock.currentTimeMillis) + 60000)
       return current.access_token
     // Once rotation starts, persist the replacement before honoring a signal.
     // Aborting after the server rotates but before saving would lose the session.

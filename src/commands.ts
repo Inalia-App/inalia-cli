@@ -94,14 +94,23 @@ const slidevSetup = Command.make('setup', {}, () => runCommand('slidev setup', t
         spinner.start('📦 Installing slidev-addon-inalia...')
         return spinner
       }),
-      (spinner, exit) => Effect.sync(() => spinner.stop(Exit.isSuccess(exit) ? '✅ Setup tasks completed!' : 'Setup failed.')),
+      (spinner, exit) => Effect.sync(() => spinner.stop(
+        Exit.isSuccess(exit) ? '✅ Setup tasks completed!'
+          : Cause.hasInterruptsOnly(exit.cause) ? 'Setup cancelled.'
+            : 'Setup failed.',
+      )),
     )
     yield* telemetry.stage('dependency_install')
     const installed = yield* dependencies.install('slidev-addon-inalia').pipe(Effect.as(true), Effect.catch(() => Effect.succeed(false)))
     yield* telemetry.stage('slides_write')
     yield* Effect.sync(() => spinner.message('📝 Updating slides.md...'))
     const path = resolve(process.cwd(), 'slides.md')
-    yield* files.write(path, addInaliaAddon(yield* files.read(path)))
+    const slides = yield* files.read(path)
+    const updated = yield* Effect.try({
+      try: () => addInaliaAddon(slides),
+      catch: error => error instanceof CliError ? error : new CliError('Invalid slide frontmatter.', 'configuration', error),
+    })
+    yield* files.write(path, updated)
     return installed
   }))
   if (installSuccess)

@@ -39,7 +39,7 @@ function callbackRequest(url: URL) {
   get(url, response => response.resume()).on('error', () => {})
 }
 
-describe('oAuth client', () => {
+describe('OAuth client', () => {
   it('defaults to the hosted API origin', async () => {
     expect(normalizeEndpoint()).toBe('https://api.inalia.app')
     const fetcher = vi.fn().mockResolvedValue({ ok: false, status: 503 })

@@ -1,16 +1,18 @@
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import * as p from '@clack/prompts'
+import { Effect } from 'effect'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Terminal } from '../src/services'
 import { configPath, consent as consentEffect, environmentOverride, readPreference as readPreferenceEffect, savePreference as savePreferenceEffect } from '../src/telemetry/preferences'
-import { promise } from './effect'
+import { promise, run } from './effect'
 
-const consent = promise(consentEffect)
+const confirm = vi.fn<typeof Terminal.Service.confirm>()
+const terminal = { confirm } as unknown as typeof Terminal.Service
+const consent = (interactive?: boolean) => run(consentEffect(interactive).pipe(Effect.provideService(Terminal, terminal)))
 const readPreference = promise(readPreferenceEffect)
 const savePreference = promise(savePreferenceEffect)
 
-vi.mock('@clack/prompts', () => ({ confirm: vi.fn(), isCancel: (value: unknown) => typeof value === 'symbol' }))
 let directory: string
 
 beforeEach(async () => {
@@ -28,12 +30,12 @@ afterEach(async () => {
 
 describe('telemetry preferences', () => {
   it.each([true, false])('asks once and privately persists an explicit %s', async (enabled) => {
-    vi.mocked(p.confirm).mockResolvedValue(enabled)
+    confirm.mockReturnValue(Effect.succeed(enabled))
     expect(await readPreference()).toBeUndefined()
     expect((await consent(true)).enabled).toBe(enabled)
     expect((await consent(true)).enabled).toBe(enabled)
-    expect(p.confirm).toHaveBeenCalledTimes(1)
-    expect(p.confirm).toHaveBeenCalledWith(expect.objectContaining({ initialValue: false }))
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ initialValue: false }))
     const stored = await readPreference()
     expect(stored?.installationId).toEqual(enabled ? expect.any(String) : undefined)
     expect((await stat(configPath())).mode & 0o777).toBe(0o600)
@@ -41,7 +43,7 @@ describe('telemetry preferences', () => {
   })
 
   it('does not persist or send when the prompt is cancelled', async () => {
-    vi.mocked(p.confirm).mockResolvedValue(Symbol('cancel'))
+    confirm.mockReturnValue(Effect.succeed(Symbol('cancel')))
     expect(await consent(true)).toEqual({ enabled: false })
     expect(await readPreference()).toBeUndefined()
   })
@@ -49,7 +51,7 @@ describe('telemetry preferences', () => {
   it('does not prompt or save an unset preference in non-interactive sessions', async () => {
     expect(await consent(false)).toEqual({ enabled: false })
     expect(await readPreference()).toBeUndefined()
-    expect(p.confirm).not.toHaveBeenCalled()
+    expect(confirm).not.toHaveBeenCalled()
   })
 
   it('does not prompt in CI even when both streams are terminals', async () => {
@@ -60,7 +62,7 @@ describe('telemetry preferences', () => {
       Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true })
       Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true })
       expect(await consent()).toEqual({ enabled: false })
-      expect(p.confirm).not.toHaveBeenCalled()
+      expect(confirm).not.toHaveBeenCalled()
       expect(await readPreference()).toBeUndefined()
     }
     finally {
@@ -78,7 +80,7 @@ describe('telemetry preferences', () => {
   it('uses the saved opt-in in non-interactive sessions', async () => {
     const stored = await savePreference(true)
     expect(await consent(false)).toEqual(stored)
-    expect(p.confirm).not.toHaveBeenCalled()
+    expect(confirm).not.toHaveBeenCalled()
   })
 
   it('preserves unrelated configuration and forgets identity when disabled or reset', async () => {
@@ -105,14 +107,14 @@ describe('telemetry preferences', () => {
     expect((await consent(true)).enabled).toBe(value === '1')
     expect(await readFile(configPath(), 'utf8')).toBe(before)
     expect(await readPreference()).toEqual(saved)
-    expect(p.confirm).not.toHaveBeenCalled()
+    expect(confirm).not.toHaveBeenCalled()
   })
 
   it('gives DO_NOT_TRACK priority over opt-in and does not create config', async () => {
     vi.stubEnv('INALIA_TELEMETRY', '1')
     vi.stubEnv('DO_NOT_TRACK', '1')
     expect(await consent(true)).toEqual({ enabled: false })
-    expect(p.confirm).not.toHaveBeenCalled()
+    expect(confirm).not.toHaveBeenCalled()
     expect(await readPreference()).toBeUndefined()
   })
 
@@ -129,7 +131,7 @@ describe('telemetry preferences', () => {
     await savePreference(false)
     await writeFile(configPath(), value)
     expect(await consent(true)).toEqual({ enabled: false })
-    expect(p.confirm).not.toHaveBeenCalled()
+    expect(confirm).not.toHaveBeenCalled()
   })
 
   it('rejects invalid overrides instead of falling back to stored opt-in', async () => {
@@ -139,11 +141,11 @@ describe('telemetry preferences', () => {
   })
 
   it('does not enable telemetry if saving consent fails', async () => {
-    vi.mocked(p.confirm).mockImplementation(async () => {
+    confirm.mockImplementation(() => Effect.promise(async () => {
       await writeFile(join(directory, 'inalia'), 'blocked')
       return true
-    })
+    }))
     expect(await consent(true)).toEqual({ enabled: false })
-    expect(p.confirm).toHaveBeenCalledOnce()
+    expect(confirm).toHaveBeenCalledOnce()
   })
 })

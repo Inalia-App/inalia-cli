@@ -1,9 +1,11 @@
 import type { Stats } from 'node:fs'
 import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import * as fs from 'node:fs/promises'
+import { dirname } from 'node:path'
 import process from 'node:process'
 import * as p from '@clack/prompts'
-import { Context, Effect, Layer } from 'effect'
+import { Context, Effect, Exit, Layer } from 'effect'
 import { addDependency } from 'nypm'
 import { CliError } from './errors'
 
@@ -115,3 +117,19 @@ export const DependenciesLive = Layer.succeed(Dependencies, {
 })
 
 export const ServicesLive = Layer.mergeAll(FilesLive, HttpLive, TerminalLive, DependenciesLive)
+
+// Atomic writes are shared by credentials and preferences. The entire commit is
+// uninterruptible: once started it either finishes or removes its temporary file.
+export const atomicWrite = Effect.fn('files.atomicWrite')(function* (path: string, content: string) {
+  const files = yield* Files
+  yield* files.mkdir(dirname(path), { recursive: true, mode: 0o700 })
+  yield* files.chmod(dirname(path), 0o700)
+  const temporary = `${path}.${randomBytes(12).toString('hex')}.tmp`
+  yield* Effect.acquireUseRelease(
+    Effect.succeed(temporary),
+    temporary => files.write(temporary, content, { mode: 0o600, flag: 'wx' }).pipe(
+      Effect.andThen(files.rename(temporary, path)), Effect.andThen(files.chmod(path, 0o600)),
+    ),
+    (temporary, exit) => Exit.isFailure(exit) ? files.remove(temporary).pipe(Effect.orDie) : Effect.void,
+  )
+}, Effect.uninterruptible)

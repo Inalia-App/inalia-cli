@@ -3,14 +3,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Cause, Deferred, Effect, Exit, Fiber } from 'effect'
 import { addDependency } from 'nypm'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { optional } from '../src/effects'
 import { CliError } from '../src/errors'
-import { atomicWrite } from '../src/oauth/store'
-import { Dependencies, Files } from '../src/services'
+import { atomicWrite, Dependencies, Files, Http } from '../src/services'
 import { run } from './effect'
 
 vi.mock('nypm', () => ({ addDependency: vi.fn() }))
+afterEach(() => vi.unstubAllGlobals())
 
 describe('Effect service boundaries', () => {
   it('does not abandon an in-flight package-manager mutation on interruption', async () => {
@@ -62,5 +62,22 @@ describe('Effect service boundaries', () => {
     expect(await run(Effect.die(new Error('SDK defect')).pipe(optional('fallback')))).toBe('fallback')
     const exit = await run(Effect.exit(Effect.interrupt.pipe(optional('fallback'))))
     expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+  })
+
+  it('aborts the actual fetch when its fiber is interrupted', async () => {
+    let signal: AbortSignal | undefined
+    await run(Effect.gen(function* () {
+      const started = yield* Deferred.make<void>()
+      vi.stubGlobal('fetch', vi.fn((_url: string, options: RequestInit) => new Promise((_resolve, reject) => {
+        signal = options.signal!
+        signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+        Deferred.doneUnsafe(started, Effect.void)
+      })))
+      const http = yield* Http
+      const fiber = yield* http.request('https://inalia.example/api/me').pipe(Effect.forkChild)
+      yield* Deferred.await(started)
+      yield* Fiber.interrupt(fiber)
+    }))
+    expect(signal?.aborted).toBe(true)
   })
 })

@@ -5,8 +5,7 @@ import process from 'node:process'
 import { Effect, Schema } from 'effect'
 import { optional } from '../effects'
 import { CliError, hasCode } from '../errors'
-import { atomicWrite } from '../oauth/store'
-import { Files, Terminal } from '../services'
+import { atomicWrite, Files, Terminal } from '../services'
 
 export interface Preference {
   enabled: boolean

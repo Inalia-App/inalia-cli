@@ -43,12 +43,9 @@ export function createAnalytics(settings: { apiKey: string, host: string }, inst
       if (Number.isSafeInteger(userId) && userId > 0)
         distinctId = `user:${userId}`
     }),
-    capture: (event, properties) => Effect.sync(() => {
-      try {
-        client.capture({ distinctId, event, properties, options: { process_person_profile: false } })
-      }
-      catch {}
-    }),
+    capture: (event, properties) => Effect.try(() => {
+      client.capture({ distinctId, event, properties, options: { process_person_profile: false } })
+    }).pipe(Effect.ignore),
     close: () => Effect.tryPromise(() => client.shutdown(timeout)).pipe(Effect.ignore),
   }
 }

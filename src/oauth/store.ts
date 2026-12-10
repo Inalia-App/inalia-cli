@@ -1,10 +1,10 @@
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import process from 'node:process'
 import { Effect, Schema } from 'effect'
 import { CliError, hasCode } from '../errors'
-import { Files } from '../services'
+import { atomicWrite, Files } from '../services'
 
 export const Credentials = Schema.Struct({
   client_id: Schema.NonEmptyString,
@@ -56,22 +56,6 @@ export const readCredentials = Effect.fn('credentials.read')(function* (endpoint
     'authentication',
   )))
 })
-
-// Atomic writes are shared by credentials and preferences. The entire commit is
-// uninterruptible: once started it either finishes or removes its temporary file.
-export const atomicWrite = Effect.fn('files.atomicWrite')(function* (path: string, content: string) {
-  const files = yield* Files
-  yield* files.mkdir(dirname(path), { recursive: true, mode: 0o700 })
-  yield* files.chmod(dirname(path), 0o700)
-  const temporary = `${path}.${randomBytes(12).toString('hex')}.tmp`
-  yield* Effect.acquireUseRelease(
-    Effect.succeed(temporary),
-    temporary => files.write(temporary, content, { mode: 0o600, flag: 'wx' }).pipe(
-      Effect.andThen(files.rename(temporary, path)), Effect.andThen(files.chmod(path, 0o600)),
-    ),
-    temporary => files.remove(temporary).pipe(Effect.orDie),
-  )
-}, Effect.uninterruptible)
 
 export const saveCredentials = Effect.fn('credentials.save')(function* (endpoint: string, data: Credentials) {
   endpoint = yield* endpointEffect(endpoint)

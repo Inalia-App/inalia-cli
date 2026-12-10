@@ -61,13 +61,10 @@ export function createErrorReporting(dsn: string, command: Command, signal: Abor
   })
   client.init()
   return {
-    report: (error, currentStage) => Effect.sync(() => {
+    report: (error, currentStage) => Effect.try(() => {
       stage = currentStage
-      try {
-        client.captureException(error)
-      }
-      catch {}
-    }),
+      client.captureException(error)
+    }).pipe(Effect.ignore),
     close: () => Effect.tryPromise(() => client.close(timeout)).pipe(Effect.asVoid, Effect.ignore),
   }
 }

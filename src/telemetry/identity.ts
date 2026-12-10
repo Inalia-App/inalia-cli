@@ -1,5 +1,5 @@
 import type { Connection } from '../connection'
-import { Effect, Schema } from 'effect'
+import { Clock, Effect, Schema } from 'effect'
 import { optional } from '../effects'
 import { cliEndpoint } from '../connection'
 import { readCredentials } from '../oauth/store'
@@ -14,7 +14,7 @@ export const resolveAnalyticsUserId = Effect.fn('telemetry.identity')(function* 
     if (new URL(endpoint).origin !== 'https://api.inalia.app')
       return undefined
     const credentials = connection ? undefined : yield* readCredentials(endpoint)
-    if (!connection && (!credentials || credentials.expires_at <= Date.now()))
+    if (!connection && (!credentials || credentials.expires_at <= (yield* Clock.currentTimeMillis)))
       return undefined
     const token = connection?.token ?? credentials!.access_token
     const auth = connection?.auth ?? 'oauth'

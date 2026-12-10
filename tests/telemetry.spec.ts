@@ -2,6 +2,7 @@ import { Effect } from 'effect'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CliError } from '../src/errors'
 import { startTelemetry } from '../src/telemetry'
+import { destinations } from '../src/telemetry/destinations'
 import { resolveAnalyticsUserId } from '../src/telemetry/identity'
 import { consent } from '../src/telemetry/preferences'
 import { createProviders } from '../src/telemetry/providers'
@@ -25,7 +26,10 @@ beforeEach(() => {
   for (const fn of [analytics.identify, analytics.capture, analytics.close, errors.report, errors.close, close])
     fn.mockReturnValue(Effect.void)
 })
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+  vi.unstubAllEnvs()
+  vi.unstubAllGlobals()
+})
 
 describe('telemetry lifecycle', () => {
   it('does not ask for consent or load providers when destinations are unconfigured', async () => {
@@ -157,5 +161,22 @@ describe('telemetry lifecycle', () => {
     })))
     expect(analytics.capture.mock.calls[1][1].outcome).toBe('cancelled')
     expect(close).toHaveBeenCalledOnce()
+  })
+})
+
+describe('telemetry destinations', () => {
+  const bundled = {
+    posthogApiKey: 'phc_public',
+    posthogHost: 'https://eu.i.posthog.com',
+    sentryDsn: 'https://public@sentry.example.com/1',
+  }
+
+  it('returns the build-injected destinations directly and ignores runtime environment overrides', () => {
+    vi.stubGlobal('__INALIA_TELEMETRY__', bundled)
+    vi.stubEnv('INALIA_POSTHOG_API_KEY', 'other-key')
+    vi.stubEnv('INALIA_POSTHOG_HOST', 'https://other.example.com')
+    vi.stubEnv('INALIA_SENTRY_DSN', 'https://other@example.com/2')
+    vi.stubEnv('INALIA_ENDPOINT', 'http://localhost:8000')
+    expect(destinations()).toBe(bundled)
   })
 })

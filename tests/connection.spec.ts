@@ -1,11 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Effect } from 'effect'
-import { CliError } from '../src/errors'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { cliEndpoint, connect as connectEffect, connectionEnv } from '../src/connection'
+import { CliError } from '../src/errors'
+import { accessToken, login } from '../src/oauth/client'
 import { promise } from './effect'
 
 const connect = promise(connectEffect)
-import { accessToken, login } from '../src/oauth/client'
 
 vi.mock('../src/oauth/client', () => ({ accessToken: vi.fn(), login: vi.fn() }))
 
@@ -17,7 +17,7 @@ beforeEach(() => {
   vi.mocked(login).mockReturnValue(Effect.succeed(undefined))
 })
 
-describe('cLI connection', () => {
+describe('CLI connection', () => {
   it('uses only the CLI endpoint override', () => {
     vi.stubEnv('VITE_INALIA_ENDPOINT', 'https://ignored.example')
     expect(cliEndpoint()).toBe('https://api.inalia.app')

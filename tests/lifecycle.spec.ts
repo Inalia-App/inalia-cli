@@ -19,7 +19,6 @@ beforeEach(async () => {
 })
 afterEach(async () => {
   vi.unstubAllEnvs()
-  vi.unstubAllGlobals()
   await rm(directory, { recursive: true, force: true })
 })
 
@@ -128,24 +127,5 @@ describe('scoped OAuth resources', () => {
       expect((yield* readCredentials(endpoint)).refresh_token).toBe('rotated')
     }))
     await expect(stat(`${credentialPath(endpoint)}.lock`)).rejects.toMatchObject({ code: 'ENOENT' })
-  })
-})
-
-describe('HTTP cancellation', () => {
-  it('aborts the actual fetch when its fiber is interrupted', async () => {
-    let signal: AbortSignal | undefined
-    await run(Effect.gen(function* () {
-      const started = yield* Deferred.make<void>()
-      vi.stubGlobal('fetch', vi.fn((_url: string, options: RequestInit) => new Promise((_resolve, reject) => {
-        signal = options.signal!
-        signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
-        Deferred.doneUnsafe(started, Effect.void)
-      })))
-      const http = yield* Http
-      const fiber = yield* http.request(`${endpoint}/api/me`).pipe(Effect.forkChild)
-      yield* Deferred.await(started)
-      yield* Fiber.interrupt(fiber)
-    }))
-    expect(signal?.aborted).toBe(true)
   })
 })
