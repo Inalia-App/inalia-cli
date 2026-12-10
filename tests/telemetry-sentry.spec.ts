@@ -1,4 +1,5 @@
 import type { ErrorEvent } from '@sentry/node'
+import { Effect } from 'effect'
 import { createTransport, NodeClient } from '@sentry/node'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createErrorReporting, sanitizeSentryEvent } from '../src/telemetry/sentry'
@@ -23,7 +24,7 @@ describe('Sentry error reporting', () => {
       dataCollection: { userInfo: false, cookies: false, httpHeaders: false, httpBodies: [], frameContextLines: 0, stackFrameVariables: false },
     })
     expect(client.init).toHaveBeenCalledOnce()
-    await errors.close()
+    await Effect.runPromise(errors.close())
     expect(client.close).toHaveBeenCalledWith(1000)
   })
 
@@ -31,7 +32,7 @@ describe('Sentry error reporting', () => {
     const errors = createErrorReporting(dsn, 'auth login', new AbortController().signal, 1000)
     const error = new Error('private')
     client.captureException.mockImplementationOnce(() => { throw new Error('offline') })
-    expect(() => errors.report(error, 'authentication')).not.toThrow()
+    expect(() => Effect.runSync(errors.report(error, 'authentication'))).not.toThrow()
     expect(client.captureException).toHaveBeenCalledWith(error)
     const beforeSend = vi.mocked(NodeClient).mock.calls[0][0].beforeSend!
     expect(beforeSend({} as ErrorEvent, {})).toMatchObject({ tags: { command: 'auth login', stage: 'authentication' } })

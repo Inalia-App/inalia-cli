@@ -1,6 +1,9 @@
+import { Effect } from 'effect'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readCredentials } from '../src/oauth/store'
-import { resolveAnalyticsUserId } from '../src/telemetry/identity'
+import { resolveAnalyticsUserId as resolveAnalyticsUserIdEffect } from '../src/telemetry/identity'
+import { promise } from './effect'
+const resolveAnalyticsUserId = promise(resolveAnalyticsUserIdEffect)
 
 vi.mock('../src/oauth/store', () => ({ readCredentials: vi.fn() }))
 const connection = { endpoint: 'https://api.inalia.app', token: 'secret', auth: 'token' as const }
@@ -25,10 +28,10 @@ describe('analytics account discovery', () => {
   })
 
   it('discovers the existing OAuth account without refreshing credentials', async () => {
-    vi.mocked(readCredentials).mockResolvedValue({
+    vi.mocked(readCredentials).mockReturnValue(Effect.succeed({
       endpoint: connection.endpoint, access_token: 'oauth-secret', expires_at: Date.now() + 60000,
       client_id: 'client', refresh_token: 'refresh-secret', token_endpoint: `${connection.endpoint}/oauth/token`, scopes: ['slidev:read'],
-    })
+    }))
     const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: { id: 7 } })))
     vi.stubGlobal('fetch', fetcher)
     expect(await resolveAnalyticsUserId()).toBe(7)
@@ -53,10 +56,10 @@ describe('analytics account discovery', () => {
     const fetcher = vi.fn()
     vi.stubGlobal('fetch', fetcher)
     expect(await resolveAnalyticsUserId()).toBeUndefined()
-    vi.mocked(readCredentials).mockResolvedValue({
+    vi.mocked(readCredentials).mockReturnValue(Effect.succeed({
       endpoint: connection.endpoint, access_token: 'expired', expires_at: Date.now() - 1,
       client_id: 'client', refresh_token: 'refresh-secret', token_endpoint: `${connection.endpoint}/oauth/token`, scopes: ['slidev:read'],
-    })
+    }))
     expect(await resolveAnalyticsUserId()).toBeUndefined()
     expect(fetcher).not.toHaveBeenCalled()
   })

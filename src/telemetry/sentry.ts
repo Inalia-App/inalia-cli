@@ -4,6 +4,7 @@ import { createTransport, defaultStackParser, NodeClient } from '@sentry/node'
 import { dirname, relative } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
+import { Effect } from 'effect'
 import packageJSON from '../../package.json' with { type: 'json' }
 
 const directory = dirname(fileURLToPath(import.meta.url))
@@ -60,16 +61,14 @@ export function createErrorReporting(dsn: string, command: Command, signal: Abor
   })
   client.init()
   return {
-    report(error, currentStage) {
+    report: (error, currentStage) => Effect.sync(() => {
       stage = currentStage
       try {
         client.captureException(error)
       }
       catch {}
-    },
-    async close() {
-      await client.close(timeout)
-    },
+    }),
+    close: () => Effect.tryPromise(() => client.close(timeout)).pipe(Effect.asVoid, Effect.ignore),
   }
 }
 

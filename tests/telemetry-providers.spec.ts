@@ -1,6 +1,9 @@
+import { Effect } from 'effect'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAnalytics } from '../src/telemetry/posthog'
-import { createProviders } from '../src/telemetry/providers'
+import { createProviders as createProvidersEffect } from '../src/telemetry/providers'
+import { promise, run } from './effect'
+const createProviders = promise(createProvidersEffect)
 import { createErrorReporting } from '../src/telemetry/sentry'
 
 const analytics = vi.hoisted(() => ({ identify: vi.fn(), capture: vi.fn(), close: vi.fn() }))
@@ -12,8 +15,8 @@ beforeEach(() => {
   vi.resetAllMocks()
   vi.mocked(createAnalytics).mockReturnValue(analytics)
   vi.mocked(createErrorReporting).mockReturnValue(errors)
-  analytics.close.mockResolvedValue(undefined)
-  errors.close.mockResolvedValue(undefined)
+  analytics.close.mockReturnValue(Effect.void)
+  errors.close.mockReturnValue(Effect.void)
 })
 afterEach(() => vi.useRealTimers())
 
@@ -25,7 +28,7 @@ describe('telemetry provider composition', () => {
     expect(createErrorReporting).toHaveBeenCalledWith(settings.sentryDsn, 'auth login', signal, 1000)
     expect(providers.analytics).toBe(analytics)
     expect(providers.errors).toBe(errors)
-    await providers.close()
+    await run(providers.close())
     expect(analytics.close).toHaveBeenCalledOnce()
     expect(errors.close).toHaveBeenCalledOnce()
     expect(signal.aborted).toBe(true)
@@ -39,7 +42,7 @@ describe('telemetry provider composition', () => {
     expect(createErrorReporting).toHaveBeenCalledTimes(provider === 'sentry' ? 1 : 0)
     expect(providers.analytics).toBe(provider === 'posthog' ? analytics : undefined)
     expect(providers.errors).toBe(provider === 'sentry' ? errors : undefined)
-    await providers.close()
+    await run(providers.close())
   })
 
   it.each(['posthog', 'sentry'] as const)('isolates %s initialization failures', async (provider) => {
@@ -48,16 +51,16 @@ describe('telemetry provider composition', () => {
     const providers = await createProviders(settings, 'cli:uuid', 'auth login')
     expect(providers.analytics).toBe(provider === 'posthog' ? undefined : analytics)
     expect(providers.errors).toBe(provider === 'sentry' ? undefined : errors)
-    await expect(providers.close()).resolves.toBeUndefined()
+    await expect(run(providers.close())).resolves.toBeUndefined()
   })
 
   it('aborts requests and returns within the shared deadline even if both adapters stall', async () => {
     vi.useFakeTimers()
-    analytics.close.mockReturnValue(new Promise(() => {}))
-    errors.close.mockReturnValue(new Promise(() => {}))
+    analytics.close.mockReturnValue(Effect.never)
+    errors.close.mockReturnValue(Effect.never)
     const providers = await createProviders(settings, 'cli:uuid', 'auth login')
     const signal = vi.mocked(createAnalytics).mock.calls[0][2]
-    const closed = providers.close()
+    const closed = run(providers.close())
     await vi.advanceTimersByTimeAsync(999)
     expect(signal.aborted).toBe(false)
     expect(analytics.close).toHaveBeenCalledOnce()
@@ -69,9 +72,9 @@ describe('telemetry provider composition', () => {
 
   it('still closes the other adapter if shutdown throws or rejects', async () => {
     analytics.close.mockImplementationOnce(() => { throw new Error('offline') })
-    errors.close.mockRejectedValueOnce(new Error('offline'))
+    errors.close.mockReturnValueOnce(Effect.die(new Error('offline')))
     const providers = await createProviders(settings, 'cli:uuid', 'auth login')
-    await expect(providers.close()).resolves.toBeUndefined()
+    await expect(run(providers.close())).resolves.toBeUndefined()
     expect(errors.close).toHaveBeenCalledOnce()
   })
 })

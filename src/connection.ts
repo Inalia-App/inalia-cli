@@ -1,5 +1,6 @@
 import process from 'node:process'
 import { parseEnv } from 'node:util'
+import { Effect } from 'effect'
 import { accessToken, login } from './oauth/client'
 
 export interface Connection {
@@ -12,24 +13,18 @@ export function cliEndpoint(): string {
   return process.env.INALIA_ENDPOINT?.trim() || 'https://api.inalia.app'
 }
 
-export async function connect(content: string, onUrl: (message: string) => void): Promise<Connection> {
+export const connect = Effect.fn('connection.connect')(function* (content: string, onUrl: (message: string) => Effect.Effect<void>) {
   const env = parseEnv(content)
   const token = (process.env.VITE_INALIA_API_KEY ?? env.VITE_INALIA_API_KEY ?? '').replace(/\\\$/g, '$').trim()
   const endpoint = cliEndpoint()
   if (token)
-    return { endpoint, token, auth: 'token' }
+    return { endpoint, token, auth: 'token' } satisfies Connection
 
-  // Refresh an existing session first; browser sign-in also recovers expired or revoked sessions.
-  let oauthToken: string
-  try {
-    oauthToken = await accessToken(endpoint)
-  }
-  catch {
-    await login({ endpoint, onUrl })
-    oauthToken = await accessToken(endpoint)
-  }
-  return { endpoint, token: oauthToken, auth: 'oauth' }
-}
+  // Preserve browser recovery for expired, missing, or revoked sessions.
+  const oauthToken = yield* accessToken(endpoint).pipe(Effect.catch(() =>
+    login({ endpoint, onUrl }).pipe(Effect.andThen(() => accessToken(endpoint)))))
+  return { endpoint, token: oauthToken, auth: 'oauth' } satisfies Connection
+})
 
 export function connectionEnv(connection: Connection, talkNumber: string): Record<string, string | undefined> {
   return {

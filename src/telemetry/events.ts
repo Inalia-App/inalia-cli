@@ -1,10 +1,11 @@
+import type { Effect } from 'effect'
 import type { ErrorCategory } from '../errors'
 import type { Command, Outcome, Stage } from './types'
 
 export interface Analytics {
-  identify: (userId: number) => void
-  capture: (event: EventName, properties: EventProperties) => void
-  close: () => Promise<void>
+  identify: (userId: number) => Effect.Effect<void>
+  capture: (event: EventName, properties: EventProperties) => Effect.Effect<void>
+  close: () => Effect.Effect<void>
 }
 
 export type EventName = 'cli_command_started' | 'cli_command_finished'

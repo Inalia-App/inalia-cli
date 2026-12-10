@@ -4,8 +4,18 @@ import { get } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { accessToken, login, logout, pkceChallenge, trustedUrl } from '../src/oauth/client'
-import { credentialPath, normalizeEndpoint, readCredentials, saveCredentials } from '../src/oauth/store'
+import { Effect } from 'effect'
+import { accessToken as accessTokenEffect, login as loginEffect, logout as logoutEffect, pkceChallenge, trustedUrl } from '../src/oauth/client'
+import type { LoginOptions } from '../src/oauth/client'
+import { credentialPath, normalizeEndpoint, readCredentials as readCredentialsEffect, saveCredentials as saveCredentialsEffect } from '../src/oauth/store'
+import { promise, run } from './effect'
+
+const accessToken = promise(accessTokenEffect)
+const logout = promise(logoutEffect)
+const readCredentials = promise(readCredentialsEffect)
+const saveCredentials = promise(saveCredentialsEffect)
+const login = ({ onUrl, ...options }: Omit<LoginOptions, 'onUrl'> & { onUrl?: (message: string) => void } = {}) =>
+  run(loginEffect({ ...options, ...(onUrl ? { onUrl: message => Effect.sync(() => onUrl(message)) } : {}) }))
 
 const endpoint = 'https://inalia.example'
 let directory: string

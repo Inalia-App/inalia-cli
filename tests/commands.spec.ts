@@ -1,4 +1,8 @@
 import process from 'node:process'
+import { Effect } from 'effect'
+import { run as cliRun } from '../src/commands'
+import { CliError } from '../src/errors'
+import { run as runEffect } from './effect'
 import * as p from '@clack/prompts'
 import { addDependency } from 'nypm'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -37,13 +41,11 @@ vi.mock('@clack/prompts', () => ({
 }))
 
 async function run(...args: string[]) {
-  const argv = process.argv
-  process.argv = ['node', 'inalia', ...args]
   try {
-    await import('../src/index')
+    await runEffect(cliRun(args))
   }
-  finally {
-    process.argv = argv
+  catch {
+    process.exitCode = 1
   }
 }
 
@@ -53,19 +55,27 @@ beforeEach(() => {
   vi.unstubAllEnvs()
   vi.stubEnv('INALIA_ENDPOINT', 'https://dev.example')
   process.exitCode = 0
-  vi.mocked(startTelemetry).mockResolvedValue(telemetry)
-  telemetry.finish.mockResolvedValue(undefined)
+  vi.mocked(startTelemetry).mockReturnValue(Effect.succeed(telemetry))
+  telemetry.identify.mockReturnValue(Effect.void)
+  telemetry.stage.mockReturnValue(Effect.void)
+  telemetry.finish.mockReturnValue(Effect.void)
+  vi.mocked(login).mockReturnValue(Effect.succeed(undefined))
+  vi.mocked(logout).mockReturnValue(Effect.void)
+  vi.mocked(savePreference).mockReturnValue(Effect.succeed(undefined))
+  files.access.mockResolvedValue(undefined)
+  files.writeFile.mockResolvedValue(undefined)
+  vi.mocked(addDependency).mockResolvedValue(undefined)
   files.readFile.mockImplementation(async (path: string) => path.endsWith('slides.md') ? '---\ntheme: default\n---\n' : '# Keep\nOTHER=value\n')
-  vi.mocked(connect).mockResolvedValue({ endpoint: 'https://dev.example', token: 'oauth-secret', auth: 'oauth' })
-  vi.mocked(fetchUsername).mockResolvedValue('owner')
-  vi.mocked(listTalks).mockResolvedValue([{ number: 7, title: 'Talk' }])
+  vi.mocked(connect).mockReturnValue(Effect.succeed({ endpoint: 'https://dev.example', token: 'oauth-secret', auth: 'oauth' }))
+  vi.mocked(fetchUsername).mockReturnValue(Effect.succeed('owner'))
+  vi.mocked(listTalks).mockReturnValue(Effect.succeed([{ number: 7, title: 'Talk' }]))
   vi.mocked(p.select).mockResolvedValue('7')
 })
 
 describe('cli commands', () => {
   it('moves sign-in under auth and preserves login options', async () => {
     await run('auth', 'login', '--no-open', '--read-only')
-    expect(login).toHaveBeenCalledWith({ endpoint: 'https://dev.example', open: false, readOnly: true, onUrl: p.log.info })
+    expect(login).toHaveBeenCalledWith({ endpoint: 'https://dev.example', open: false, readOnly: true, onUrl: expect.any(Function) })
     expect(telemetry.identify).toHaveBeenCalledWith()
     expect(vi.mocked(login).mock.invocationCallOrder[0]).toBeLessThan(telemetry.identify.mock.invocationCallOrder[0])
   })
@@ -95,16 +105,16 @@ describe('cli commands', () => {
   it('runs the shared selection in explicit setup and updates slides', async () => {
     await run('slidev', 'setup')
     expect(connect).toHaveBeenCalledTimes(1)
-    expect(files.writeFile).toHaveBeenCalledWith(expect.stringContaining('slides.md'), expect.stringContaining('slidev-addon-inalia'), 'utf8')
+    expect(files.writeFile).toHaveBeenCalledWith(expect.stringContaining('slides.md'), expect.stringContaining('slidev-addon-inalia'), expect.objectContaining({ encoding: 'utf8' }))
   })
 
   it.each(['cancel', 'empty', 'failure'])('does not change files on %s', async (scenario) => {
     if (scenario === 'cancel')
       vi.mocked(p.select).mockResolvedValue(Symbol('cancel'))
     if (scenario === 'empty')
-      vi.mocked(listTalks).mockResolvedValue([])
+      vi.mocked(listTalks).mockReturnValue(Effect.succeed([]))
     if (scenario === 'failure')
-      vi.mocked(listTalks).mockRejectedValue(new Error('Unavailable'))
+      vi.mocked(listTalks).mockReturnValue(Effect.fail(new CliError('Unavailable', 'connection')))
     await run('talk', 'select')
     expect(files.writeFile).not.toHaveBeenCalled()
     if (scenario === 'failure')
@@ -129,13 +139,13 @@ describe('cli commands', () => {
   })
 
   it.each(['cancelled', 'skipped', 'failed'] as const)('reports selection outcome %s', async (outcome) => {
-    const error = new Error('Unavailable')
+    const error = new CliError('Unavailable', 'connection')
     if (outcome === 'cancelled')
       vi.mocked(p.select).mockResolvedValue(Symbol('cancel'))
     if (outcome === 'skipped')
-      vi.mocked(listTalks).mockResolvedValue([])
+      vi.mocked(listTalks).mockReturnValue(Effect.succeed([]))
     if (outcome === 'failed')
-      vi.mocked(listTalks).mockRejectedValue(error)
+      vi.mocked(listTalks).mockReturnValue(Effect.fail(error))
     await run('talk', 'select')
     expect(telemetry.finish).toHaveBeenCalledWith(outcome, outcome === 'failed' ? error : undefined)
     process.exitCode = 0
@@ -148,7 +158,7 @@ describe('cli commands', () => {
   })
 
   it('shows telemetry status without initializing providers', async () => {
-    vi.mocked(readPreference).mockResolvedValue({ enabled: false })
+    vi.mocked(readPreference).mockReturnValue(Effect.succeed({ enabled: false }))
     await run('telemetry', 'status')
     expect(p.log.info).toHaveBeenCalledWith('Stored telemetry: disabled')
     expect(p.log.info).toHaveBeenCalledWith('Effective telemetry: disabled')

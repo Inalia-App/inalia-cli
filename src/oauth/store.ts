@@ -1,23 +1,24 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import process from 'node:process'
-import { CliError } from '../errors'
+import { Effect, Schema } from 'effect'
+import { CliError, hasCode } from '../errors'
+import { Files } from '../services'
 
-export interface Credentials {
-  client_id: string
-  token_endpoint: string
-  access_token: string
-  refresh_token: string
-  expires_at: number
-  scopes: string[]
-}
+export const Credentials = Schema.Struct({
+  client_id: Schema.NonEmptyString,
+  token_endpoint: Schema.NonEmptyString,
+  access_token: Schema.NonEmptyString,
+  refresh_token: Schema.NonEmptyString,
+  expires_at: Schema.Finite,
+  scopes: Schema.Array(Schema.String),
+})
+export type Credentials = typeof Credentials.Type
+export const StoredCredentials = Schema.Struct({ ...Credentials.fields, endpoint: Schema.String })
+export type StoredCredentials = typeof StoredCredentials.Type
 
-export interface StoredCredentials extends Credentials {
-  endpoint: string
-}
-
+// Pure validation remains synchronous; callers at effect boundaries use Effect.try.
 export function normalizeEndpoint(value = 'https://api.inalia.app'): string {
   let url: URL
   try {
@@ -34,48 +35,51 @@ export function normalizeEndpoint(value = 'https://api.inalia.app'): string {
   return url.origin
 }
 
+export const endpointEffect = (value: string) => Effect.try({ try: () => normalizeEndpoint(value), catch: error => error as CliError })
+
 export function credentialPath(endpoint: string): string {
   const key = createHash('sha256').update(normalizeEndpoint(endpoint)).digest('hex')
   return join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'inalia', 'slidev', `${key}.json`)
 }
 
-export async function readCredentials(endpoint: string): Promise<StoredCredentials> {
-  try {
-    const data = JSON.parse(await readFile(credentialPath(endpoint), 'utf8')) as Partial<StoredCredentials> | null
-    if (!data || data.endpoint !== normalizeEndpoint(endpoint)
-      || typeof data.client_id !== 'string' || !data.client_id
-      || typeof data.access_token !== 'string' || !data.access_token
-      || typeof data.refresh_token !== 'string' || !data.refresh_token
-      || typeof data.token_endpoint !== 'string' || !data.token_endpoint
-      || typeof data.expires_at !== 'number' || !Number.isFinite(data.expires_at)
-      || !Array.isArray(data.scopes) || !data.scopes.every(scope => typeof scope === 'string')) {
-      throw new Error('Invalid credentials')
-    }
-    return data as StoredCredentials
-  }
-  catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT')
-      throw new CliError('Sign in first with: npx inalia auth login', 'authentication')
-    throw new CliError('Cannot read Inalia credentials. Sign in again with: npx inalia auth login', 'authentication')
-  }
-}
+export const readCredentials = Effect.fn('credentials.read')(function* (endpoint: string) {
+  endpoint = yield* endpointEffect(endpoint)
+  const files = yield* Files
+  return yield* Effect.gen(function* () {
+    const content = yield* files.read(credentialPath(endpoint))
+    const data = yield* Schema.decodeUnknownEffect(Schema.fromJsonString(StoredCredentials))(content)
+    if (data.endpoint !== endpoint)
+      return yield* Effect.fail(new CliError('Unexpected credentials origin.', 'authentication'))
+    return data
+  }).pipe(Effect.mapError(error => new CliError(
+    hasCode(error, 'ENOENT') ? 'Sign in first with: npx inalia auth login' : 'Cannot read Inalia credentials. Sign in again with: npx inalia auth login',
+    'authentication',
+  )))
+})
 
-export async function saveCredentials(endpoint: string, data: Credentials): Promise<void> {
-  const path = credentialPath(endpoint)
-  const directory = join(path, '..')
-  await mkdir(directory, { recursive: true, mode: 0o700 })
-  await chmod(directory, 0o700)
+// Atomic writes are shared by credentials and preferences. The entire commit is
+// uninterruptible: once started it either finishes or removes its temporary file.
+export const atomicWrite = Effect.fn('files.atomicWrite')(function* (path: string, content: string) {
+  const files = yield* Files
+  yield* files.mkdir(dirname(path), { recursive: true, mode: 0o700 })
+  yield* files.chmod(dirname(path), 0o700)
   const temporary = `${path}.${randomBytes(12).toString('hex')}.tmp`
-  try {
-    await writeFile(temporary, JSON.stringify({ ...data, endpoint: normalizeEndpoint(endpoint) }), { mode: 0o600, flag: 'wx' })
-    await rename(temporary, path)
-    await chmod(path, 0o600)
-  }
-  finally {
-    await rm(temporary, { force: true })
-  }
-}
+  yield* Effect.acquireUseRelease(
+    Effect.succeed(temporary),
+    temporary => files.write(temporary, content, { mode: 0o600, flag: 'wx' }).pipe(
+      Effect.andThen(files.rename(temporary, path)), Effect.andThen(files.chmod(path, 0o600)),
+    ),
+    temporary => files.remove(temporary).pipe(Effect.orDie),
+  )
+}, Effect.uninterruptible)
 
-export async function deleteCredentials(endpoint: string): Promise<void> {
-  await rm(credentialPath(endpoint), { force: true })
-}
+export const saveCredentials = Effect.fn('credentials.save')(function* (endpoint: string, data: Credentials) {
+  endpoint = yield* endpointEffect(endpoint)
+  yield* atomicWrite(credentialPath(endpoint), JSON.stringify({ ...data, endpoint }))
+})
+
+export const deleteCredentials = Effect.fn('credentials.delete')(function* (endpoint: string) {
+  endpoint = yield* endpointEffect(endpoint)
+  const files = yield* Files
+  yield* files.remove(credentialPath(endpoint))
+})

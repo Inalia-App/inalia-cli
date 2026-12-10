@@ -1,9 +1,14 @@
+import { Data } from 'effect'
+
 export type ErrorCategory = 'authentication' | 'configuration' | 'connection' | 'filesystem' | 'dependency' | 'unexpected'
 
-export class CliError extends Error {
-  constructor(message: string, public readonly category: ErrorCategory) {
-    super(message)
-    this.name = 'CliError'
+export class CliError extends Data.TaggedError('CliError')<{
+  readonly message: string
+  readonly category: ErrorCategory
+  readonly cause?: unknown
+}> {
+  constructor(message: string, category: ErrorCategory, cause?: unknown) {
+    super({ message, category, cause })
   }
 }
 
@@ -17,4 +22,9 @@ export function errorCategory(error: unknown): ErrorCategory {
       return 'connection'
   }
   return 'unexpected'
+}
+
+export function hasCode(error: unknown, code: string): boolean {
+  return error instanceof CliError ? hasCode(error.cause, code)
+    : error instanceof Error && 'code' in error && error.code === code
 }

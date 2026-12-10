@@ -3,7 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as p from '@clack/prompts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { configPath, consent, environmentOverride, readPreference, savePreference } from '../src/telemetry/preferences'
+import { configPath, consent as consentEffect, environmentOverride, readPreference as readPreferenceEffect, savePreference as savePreferenceEffect } from '../src/telemetry/preferences'
+import { promise } from './effect'
+
+const consent = promise(consentEffect)
+const readPreference = promise(readPreferenceEffect)
+const savePreference = promise(savePreferenceEffect)
 
 vi.mock('@clack/prompts', () => ({ confirm: vi.fn(), isCancel: (value: unknown) => typeof value === 'symbol' }))
 let directory: string

@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { cliEndpoint, connect, connectionEnv } from '../src/connection'
+import { Effect } from 'effect'
+import { CliError } from '../src/errors'
+import { cliEndpoint, connect as connectEffect, connectionEnv } from '../src/connection'
+import { promise } from './effect'
+
+const connect = promise(connectEffect)
 import { accessToken, login } from '../src/oauth/client'
 
 vi.mock('../src/oauth/client', () => ({ accessToken: vi.fn(), login: vi.fn() }))
@@ -9,6 +14,7 @@ beforeEach(() => {
   vi.unstubAllEnvs()
   vi.stubEnv('INALIA_ENDPOINT', '')
   vi.stubEnv('VITE_INALIA_API_KEY', undefined)
+  vi.mocked(login).mockReturnValue(Effect.succeed(undefined))
 })
 
 describe('cLI connection', () => {
@@ -20,7 +26,7 @@ describe('cLI connection', () => {
   })
 
   it('reuses OAuth without opening the browser', async () => {
-    vi.mocked(accessToken).mockResolvedValue('oauth-secret')
+    vi.mocked(accessToken).mockReturnValue(Effect.succeed('oauth-secret'))
     expect(await connect('VITE_INALIA_ENDPOINT=https://ignored.example', vi.fn())).toEqual({
       endpoint: 'https://api.inalia.app',
       token: 'oauth-secret',
@@ -31,15 +37,15 @@ describe('cLI connection', () => {
 
   it('signs in when the session is unavailable and reads the new credentials', async () => {
     const onUrl = vi.fn()
-    vi.mocked(accessToken).mockRejectedValueOnce(new Error('No session')).mockResolvedValueOnce('new-secret')
+    vi.mocked(accessToken).mockReturnValueOnce(Effect.fail(new CliError('No session', 'authentication'))).mockReturnValueOnce(Effect.succeed('new-secret'))
     expect((await connect('', onUrl)).auth).toBe('oauth')
     expect(login).toHaveBeenCalledWith({ endpoint: 'https://api.inalia.app', onUrl })
     expect(accessToken).toHaveBeenCalledTimes(2)
   })
 
   it('propagates cancelled or failed login without retrying', async () => {
-    vi.mocked(accessToken).mockRejectedValue(new Error('No session'))
-    vi.mocked(login).mockRejectedValue(new Error('Cancelled'))
+    vi.mocked(accessToken).mockReturnValue(Effect.fail(new CliError('No session', 'authentication')))
+    vi.mocked(login).mockReturnValue(Effect.fail(new CliError('Cancelled', 'authentication')))
     await expect(connect('', vi.fn())).rejects.toThrow('Cancelled')
     expect(accessToken).toHaveBeenCalledTimes(1)
   })
