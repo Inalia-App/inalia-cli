@@ -1,8 +1,12 @@
 import type { ErrorCategory } from '../errors'
+import type { Command, Outcome, Stage } from './types'
 
-export type Command = 'auth login' | 'auth logout' | 'talk select' | 'slidev setup'
-export type Outcome = 'success' | 'partial' | 'cancelled' | 'skipped' | 'failed'
-export type Stage = 'command' | 'authentication' | 'talk_list' | 'talk_selection' | 'config_write' | 'dependency_install' | 'slides_write'
+export interface Analytics {
+  identify: (userId: number) => void
+  capture: (event: EventName, properties: EventProperties) => void
+  close: () => Promise<void>
+}
+
 export type EventName = 'cli_command_started' | 'cli_command_finished'
 
 export interface EventProperties {

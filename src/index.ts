@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import type { Telemetry } from './telemetry'
-import type { Command, Outcome } from './telemetry/events'
+import type { Command, Outcome } from './telemetry/types'
 import { access, readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import process from 'node:process'
@@ -39,6 +39,7 @@ async function selectTalk(telemetry: Telemetry): Promise<Outcome> {
   const content = await readEnvFile()
   telemetry.stage('authentication')
   const connection = await connect(content, p.log.info)
+  await telemetry.identify(connection)
   const { endpoint, token, auth } = connection
   telemetry.stage('talk_list')
   const username = await fetchUsername(endpoint, token, auth)
@@ -101,6 +102,7 @@ authCli
   .action(options => runCommand('auth login', async (telemetry) => {
     telemetry.stage('authentication')
     await login({ endpoint: cliEndpoint(), open: options.open, readOnly: options.readOnly, onUrl: p.log.info })
+    await telemetry.identify()
     p.log.success('Signed in. Run npx inalia talk select to connect your deck.')
   }))
 
@@ -108,6 +110,7 @@ authCli
   .command('logout', 'Revoke the current authorization and remove local credentials')
   .action(() => runCommand('auth logout', async (telemetry) => {
     telemetry.stage('authentication')
+    await telemetry.identify()
     await logout(cliEndpoint())
     p.log.success('Signed out of Inalia.')
   }))

@@ -97,7 +97,7 @@ export async function consent(interactive = Boolean(process.stdin.isTTY && proce
     if (!interactive)
       return { enabled: false }
     const choice = await p.confirm({
-      message: 'Help improve Inalia by sending usage statistics to PostHog and unexpected error reports to Sentry? Presentation content and credentials are excluded.',
+      message: 'Help improve Inalia by sharing usage statistics and error reports?',
       initialValue: false,
     })
     if (p.isCancel(choice))

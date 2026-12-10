@@ -1,11 +1,77 @@
 import type { ErrorEvent } from '@sentry/node'
-import type { Command, Stage } from './events'
+import type { Command, ErrorReporting, Stage } from './types'
+import { createTransport, defaultStackParser, NodeClient } from '@sentry/node'
 import { dirname, relative } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import packageJSON from '../../package.json' with { type: 'json' }
 
 const directory = dirname(fileURLToPath(import.meta.url))
+
+export function createErrorReporting(dsn: string, command: Command, signal: AbortSignal, timeout: number): ErrorReporting {
+  let stage: Stage = 'command'
+  const client = new NodeClient({
+    dsn,
+    release: `inalia@${packageJSON.version}`,
+    environment: 'production',
+    integrations: [],
+    stackParser: defaultStackParser,
+    dataCollection: {
+      userInfo: false,
+      cookies: false,
+      httpHeaders: false,
+      httpBodies: [],
+      urlQueryParams: false,
+      genAI: { inputs: false, outputs: false },
+      mcp: { inputs: false, outputs: false },
+      graphQL: { document: false, variables: false },
+      databaseQueryData: false,
+      queues: false,
+      stackFrameVariables: false,
+      frameContextLines: 0,
+    },
+    includeServerName: false,
+    includeLocalVariables: false,
+    beforeSendLog: () => null,
+    maxBreadcrumbs: 0,
+    tracePropagationTargets: [],
+    sendClientReports: false,
+    enableOpenTelemetrySetup: false,
+    enableRuntimeChannelInjection: false,
+    tracesSampleRate: 0,
+    transport: options => createTransport(options, async (request) => {
+      const response = await fetch(options.url, {
+        method: 'POST',
+        headers: options.headers,
+        body: typeof request.body === 'string' ? request.body : new Uint8Array(request.body).buffer,
+        redirect: 'error',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
+      })
+      await response.body?.cancel()
+      return {
+        statusCode: response.status,
+        headers: {
+          'retry-after': response.headers.get('retry-after'),
+          'x-sentry-rate-limits': response.headers.get('x-sentry-rate-limits'),
+        },
+      }
+    }),
+    beforeSend: event => sanitizeSentryEvent(event, command, stage),
+  })
+  client.init()
+  return {
+    report(error, currentStage) {
+      stage = currentStage
+      try {
+        client.captureException(error)
+      }
+      catch {}
+    },
+    async close() {
+      await client.close(timeout)
+    },
+  }
+}
 
 function safeFilename(filename: string | undefined): string | undefined {
   if (!filename)
@@ -15,7 +81,7 @@ function safeFilename(filename: string | undefined): string | undefined {
   try {
     const path = filename.startsWith('file:') ? fileURLToPath(filename) : filename
     const name = relative(directory, path)
-    if (/^(?:index|providers-[a-zA-Z0-9_-]+)\.mjs$/.test(name))
+    if (/^(?:index|(?:providers|posthog|sentry)-[a-zA-Z0-9_-]+)\.mjs$/.test(name))
       return `app:///dist/${name}`
   }
   catch {}

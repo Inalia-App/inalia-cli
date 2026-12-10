@@ -8,7 +8,7 @@ import { fetchUsername, listTalks } from '../src/talks'
 import { startTelemetry } from '../src/telemetry'
 import { readPreference, savePreference } from '../src/telemetry/preferences'
 
-const telemetry = vi.hoisted(() => ({ stage: vi.fn(), finish: vi.fn() }))
+const telemetry = vi.hoisted(() => ({ identify: vi.fn(), stage: vi.fn(), finish: vi.fn() }))
 vi.mock('../src/telemetry', () => ({ startTelemetry: vi.fn() }))
 vi.mock('../src/telemetry/preferences', () => ({
   configPath: () => '/config/inalia/config.json',
@@ -66,15 +66,20 @@ describe('cli commands', () => {
   it('moves sign-in under auth and preserves login options', async () => {
     await run('auth', 'login', '--no-open', '--read-only')
     expect(login).toHaveBeenCalledWith({ endpoint: 'https://dev.example', open: false, readOnly: true, onUrl: p.log.info })
+    expect(telemetry.identify).toHaveBeenCalledWith()
+    expect(vi.mocked(login).mock.invocationCallOrder[0]).toBeLessThan(telemetry.identify.mock.invocationCallOrder[0])
   })
 
   it('moves sign-out under auth', async () => {
     await run('auth', 'logout')
     expect(logout).toHaveBeenCalledWith('https://dev.example')
+    expect(telemetry.identify).toHaveBeenCalledWith()
+    expect(telemetry.identify.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(logout).mock.invocationCallOrder[0])
   })
 
   it('selects a talk using OAuth and persists only deck configuration', async () => {
     await run('talk', 'select')
+    expect(telemetry.identify).toHaveBeenCalledWith({ endpoint: 'https://dev.example', token: 'oauth-secret', auth: 'oauth' })
     expect(fetchUsername).toHaveBeenCalledWith('https://dev.example', 'oauth-secret', 'oauth')
     expect(listTalks).toHaveBeenCalledWith('https://dev.example', 'owner', 'oauth-secret', 'oauth')
     expect(files.writeFile).toHaveBeenCalledWith(expect.stringContaining('.env'), expect.stringContaining('VITE_INALIA_TALK_NUMBER="7"'), expect.any(Object))

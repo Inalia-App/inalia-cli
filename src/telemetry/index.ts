@@ -1,17 +1,21 @@
-import type { Command, EventProperties, Outcome, Stage } from './events'
+import type { Connection } from '../connection'
+import type { EventProperties } from './events'
+import type { Command, Outcome, Stage } from './types'
 import { randomUUID } from 'node:crypto'
 import process from 'node:process'
 import packageJSON from '../../package.json' with { type: 'json' }
 import { errorCategory } from '../errors'
 import { destinations } from './destinations'
+import { resolveAnalyticsUserId } from './identity'
 import { consent } from './preferences'
 
 export interface Telemetry {
+  identify: (connection?: Connection) => Promise<void>
   stage: (value: Stage) => void
   finish: (outcome: Outcome, error?: unknown) => Promise<void>
 }
 
-const disabled: Telemetry = { stage() {}, async finish() {} }
+const disabled: Telemetry = { async identify() {}, stage() {}, async finish() {} }
 
 export async function startTelemetry(command: Command): Promise<Telemetry> {
   try {
@@ -35,8 +39,18 @@ export async function startTelemetry(command: Command): Promise<Telemetry> {
     }
     let stage: Stage = 'command'
     let finished = false
-    providers.capture('cli_command_started', common)
+    try {
+      providers.analytics?.capture('cli_command_started', common)
+    }
+    catch {}
     return {
+      async identify(connection) {
+        if (!providers.analytics || finished)
+          return
+        const userId = await resolveAnalyticsUserId(connection)
+        if (userId !== undefined && !finished)
+          providers.analytics.identify(userId)
+      },
       stage(value) {
         stage = value
       },
@@ -46,15 +60,18 @@ export async function startTelemetry(command: Command): Promise<Telemetry> {
         finished = true
         try {
           const category = error === undefined ? undefined : errorCategory(error)
-          providers.capture('cli_command_finished', {
-            ...common,
-            outcome,
-            duration_ms: Math.round(performance.now() - started),
-            stage,
-            ...(category ? { error_category: category } : outcome === 'partial' ? { error_category: 'dependency' } : {}),
-          })
+          try {
+            providers.analytics?.capture('cli_command_finished', {
+              ...common,
+              outcome,
+              duration_ms: Math.round(performance.now() - started),
+              stage,
+              ...(category ? { error_category: category } : outcome === 'partial' ? { error_category: 'dependency' } : {}),
+            })
+          }
+          catch {}
           if (category === 'unexpected')
-            providers.report(error, stage)
+            providers.errors?.report(error, stage)
         }
         catch {}
         finally {

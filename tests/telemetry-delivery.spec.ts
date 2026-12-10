@@ -25,11 +25,11 @@ describe('real SDK delivery with mocked HTTP', () => {
       sentryDsn: 'https://public@sentry.example.com/1',
     }, 'cli:00000000-0000-4000-8000-000000000001', 'auth login')
     expect(requests).toHaveLength(0)
-    providers.capture('cli_command_started', {
+    providers.analytics!.capture('cli_command_started', {
       source: 'cli', cli_version: '0.1.3', node_version: '22.12.0', platform: 'linux', arch: 'x64',
       command: 'auth login', invocation_id: '00000000-0000-4000-8000-000000000002',
     })
-    providers.report(new TypeError('Bearer secret /home/private/deck'), 'authentication')
+    providers.errors!.report(new TypeError('Bearer secret /home/private/deck'), 'authentication')
     await providers.close()
     const analytics = requests.find(request => request.url.startsWith('https://eu.i.posthog.com/'))
     const errors = requests.find(request => request.url.startsWith('https://sentry.example.com/api/1/envelope/'))
