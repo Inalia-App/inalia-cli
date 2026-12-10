@@ -6,6 +6,7 @@ import { mkdir, rm, stat } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { dirname } from 'node:path'
 import process from 'node:process'
+import { CliError } from '../errors'
 import { oauthPage } from './page'
 import { credentialPath, deleteCredentials, normalizeEndpoint, readCredentials, saveCredentials } from './store'
 
@@ -48,22 +49,32 @@ export function pkceChallenge(verifier: string): string {
 }
 
 export function trustedUrl(value: string, endpoint: string): string {
-  const url = new URL(value)
-  if (url.origin !== normalizeEndpoint(endpoint) || url.username || url.password || url.hash)
-    throw new Error('OAuth endpoint must belong to the configured Inalia origin.')
-  return url.href
+  try {
+    const url = new URL(value)
+    if (url.origin === normalizeEndpoint(endpoint) && !url.username && !url.password && !url.hash)
+      return url.href
+  }
+  catch {}
+  throw new CliError('OAuth endpoint must belong to the configured Inalia origin.', 'authentication')
 }
 
 async function jsonRequest<T>(url: string, options: RequestInit = {}): Promise<T> {
-  const response = await fetch(url, {
-    ...options,
-    headers: { Accept: 'application/json', ...options.headers },
-    redirect: 'error',
-    signal: AbortSignal.timeout(15000),
-  })
-  if (!response.ok)
-    throw new Error(`Inalia authentication failed (HTTP ${response.status}). Sign in again if access was revoked.`)
-  return response.json() as Promise<T>
+  try {
+    const response = await fetch(url, {
+      ...options,
+      headers: { Accept: 'application/json', ...options.headers },
+      redirect: 'error',
+      signal: AbortSignal.timeout(15000),
+    })
+    if (!response.ok)
+      throw new CliError(`Inalia authentication failed (HTTP ${response.status}). Sign in again if access was revoked.`, 'authentication')
+    return await response.json() as T
+  }
+  catch (error) {
+    if (error instanceof CliError)
+      throw error
+    throw new CliError('Could not reach Inalia authentication. Check your connection and server configuration.', 'connection')
+  }
 }
 
 function tokenData(data: TokenResponse, requiredScopes: string[]): TokenData {
@@ -73,7 +84,7 @@ function tokenData(data: TokenResponse, requiredScopes: string[]): TokenData {
     || typeof data.token_type !== 'string' || data.token_type.toLowerCase() !== 'bearer'
     || typeof data.expires_in !== 'number' || !Number.isFinite(data.expires_in) || data.expires_in <= 0
     || !requiredScopes.every(scope => scopes.includes(scope))) {
-    throw new Error('Inalia did not grant the requested Slidev permissions.')
+    throw new CliError('Inalia did not grant the requested Slidev permissions.', 'authentication')
   }
   return {
     access_token: data.access_token,
@@ -95,12 +106,12 @@ export async function login({ endpoint = 'https://api.inalia.app', open = true, 
   endpoint = normalizeEndpoint(endpoint)
   const metadata = await jsonRequest<AuthorizationMetadata>(`${endpoint}/.well-known/oauth-authorization-server`)
   if (metadata.issuer !== endpoint && metadata.issuer !== `${endpoint}/`)
-    throw new Error('Unexpected OAuth issuer.')
+    throw new CliError('Unexpected OAuth issuer.', 'authentication')
   const authorizationEndpoint = trustedUrl(metadata.authorization_endpoint, endpoint)
   const tokenEndpoint = trustedUrl(metadata.token_endpoint, endpoint)
   const registrationEndpoint = trustedUrl(metadata.registration_endpoint, endpoint)
   if (!metadata.code_challenge_methods_supported?.includes('S256'))
-    throw new Error('Inalia must support PKCE S256.')
+    throw new CliError('Inalia must support PKCE S256.', 'authentication')
 
   const verifier = randomBytes(48).toString('base64url')
   const state = randomBytes(32).toString('base64url')
@@ -126,7 +137,7 @@ export async function login({ endpoint = 'https://api.inalia.app', open = true, 
     }
     if (url.searchParams.has('error')) {
       response.writeHead(400).end(oauthPage('denied'))
-      settle.reject(new Error('Inalia authorization was denied.'))
+      settle.reject(new CliError('Inalia authorization was denied.', 'authentication'))
       return
     }
     const code = url.searchParams.get('code')
@@ -143,10 +154,10 @@ export async function login({ endpoint = 'https://api.inalia.app', open = true, 
       server.once('error', reject)
       server.listen(0, '127.0.0.1', resolve)
     })
-    timer = setTimeout(() => settle.reject(new Error('Inalia login timed out. Please try again.')), 180000)
+    timer = setTimeout(() => settle.reject(new CliError('Inalia login timed out. Please try again.', 'authentication')), 180000)
     const address = server.address()
     if (!address || typeof address === 'string')
-      throw new Error('Cannot start the Inalia OAuth callback server.')
+      throw new CliError('Cannot start the Inalia OAuth callback server.', 'connection')
     const redirectUri = `http://127.0.0.1:${address.port}/callback`
     const client = await jsonRequest<ClientRegistration>(registrationEndpoint, {
       method: 'POST',
@@ -154,7 +165,7 @@ export async function login({ endpoint = 'https://api.inalia.app', open = true, 
       body: JSON.stringify({ client_name: 'Inalia for Slidev', redirect_uris: [redirectUri], token_endpoint_auth_method: 'none' }),
     })
     if (!client.client_id || client.token_endpoint_auth_method !== 'none' || client.client_secret)
-      throw new Error('Inalia must register a public OAuth client.')
+      throw new CliError('Inalia must register a public OAuth client.', 'authentication')
     const scopes = readOnly ? [READ_SCOPE] : [READ_SCOPE, PRESENT_SCOPE]
     const authorization = new URL(authorizationEndpoint)
     authorization.search = new URLSearchParams({
@@ -209,7 +220,7 @@ async function withCredentialLock<T>(endpoint: string, action: () => Promise<T>)
       await rm(lock, { recursive: true, force: true })
     }
   }
-  throw new Error('Inalia credentials are busy. Try again shortly.')
+  throw new CliError('Inalia credentials are busy. Try again shortly.', 'authentication')
 }
 
 export async function accessToken(endpoint: string): Promise<string> {
@@ -254,6 +265,6 @@ export async function logout(endpoint = 'https://api.inalia.app'): Promise<void>
   }
   catch {
     await deleteCredentials(endpoint)
-    throw new Error('Remote revocation failed. Local credentials were removed; ask your Inalia administrator to revoke the authorization.')
+    throw new CliError('Remote revocation failed. Local credentials were removed; ask your Inalia administrator to revoke the authorization.', 'authentication')
   }
 }

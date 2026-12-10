@@ -1,4 +1,5 @@
 import { isMap, isScalar, isSeq, parseDocument } from 'yaml'
+import { CliError } from './errors'
 
 const frontmatterPattern = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?=\r?\n|$)/
 
@@ -7,13 +8,13 @@ export function addInaliaAddon(content: string): string {
   const match = content.match(frontmatterPattern)
   const doc = parseDocument(match ? match[1] : '')
   if (doc.errors.length)
-    throw new Error(`Invalid slide frontmatter: ${doc.errors[0].message}`)
+    throw new CliError(`Invalid slide frontmatter: ${doc.errors[0].message}`, 'configuration')
   if (doc.contents !== null && !isMap(doc.contents))
-    throw new Error('Slide frontmatter must be a YAML mapping.')
+    throw new CliError('Slide frontmatter must be a YAML mapping.', 'configuration')
 
   const addons = doc.get('addons', true)
   if (addons !== undefined && !isSeq(addons))
-    throw new Error('Frontmatter addons must be a YAML sequence.')
+    throw new CliError('Frontmatter addons must be a YAML sequence.', 'configuration')
 
   // Slidev accepts both the full package name and its shorthand.
   if (addons?.items.some(item => isScalar(item) && ['inalia', 'slidev-addon-inalia'].includes(item.value as string)))

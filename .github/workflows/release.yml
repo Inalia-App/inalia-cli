@@ -17,6 +17,12 @@ jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      INALIA_POSTHOG_API_KEY: ${{ vars.INALIA_POSTHOG_API_KEY }}
+      INALIA_POSTHOG_HOST: ${{ vars.INALIA_POSTHOG_HOST }}
+      INALIA_SENTRY_DSN: ${{ vars.INALIA_SENTRY_DSN }}
+      SENTRY_ORG: ${{ vars.SENTRY_ORG }}
+      SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,5 +45,22 @@ jobs:
       - name: Update npm
         run: npm install -g npm@latest
 
+      - name: Check telemetry destinations
+        run: |
+          test -n "$INALIA_POSTHOG_API_KEY" || { echo 'Set the INALIA_POSTHOG_API_KEY repository variable (public project token).'; exit 1; }
+          test -n "$INALIA_SENTRY_DSN" || { echo 'Set the INALIA_SENTRY_DSN repository variable (CLI project DSN).'; exit 1; }
+
+      - name: Build package
+        run: pnpm run build
+
+      - name: Upload Sentry source maps
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: |
+          test -n "$SENTRY_AUTH_TOKEN" && test -n "$SENTRY_ORG" && test -n "$SENTRY_PROJECT" || { echo 'Configure SENTRY_AUTH_TOKEN, SENTRY_ORG, and SENTRY_PROJECT for CLI source maps.'; exit 1; }
+          export SENTRY_RELEASE="inalia@$(node -p 'require("./package.json").version')"
+          pnpm exec sentry-cli sourcemaps inject dist
+          pnpm exec sentry-cli sourcemaps upload --release "$SENTRY_RELEASE" --url-prefix '~/dist' dist
+
       - name: Publish to npm
-        run: pnpm publish --access public --no-git-checks --provenance
+        run: pnpm publish --ignore-scripts --access public --no-git-checks --provenance
