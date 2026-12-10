@@ -3,6 +3,7 @@ import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
+import { CliError } from '../errors'
 
 export interface Credentials {
   client_id: string
@@ -18,11 +19,17 @@ export interface StoredCredentials extends Credentials {
 }
 
 export function normalizeEndpoint(value = 'https://api.inalia.app'): string {
-  const url = new URL(value)
+  let url: URL
+  try {
+    url = new URL(value)
+  }
+  catch {
+    throw new CliError('Inalia endpoint must be a valid server origin.', 'configuration')
+  }
   const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
   if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))
     || url.username || url.password || url.search || url.hash || url.pathname !== '/') {
-    throw new Error('Inalia endpoint must be an HTTPS origin (HTTP is allowed only on loopback).')
+    throw new CliError('Inalia endpoint must be an HTTPS origin (HTTP is allowed only on loopback).', 'configuration')
   }
   return url.origin
 }
@@ -48,8 +55,8 @@ export async function readCredentials(endpoint: string): Promise<StoredCredentia
   }
   catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT')
-      throw new Error('Sign in first with: npx inalia auth login')
-    throw new Error('Cannot read Inalia credentials. Sign in again with: npx inalia auth login')
+      throw new CliError('Sign in first with: npx inalia auth login', 'authentication')
+    throw new CliError('Cannot read Inalia credentials. Sign in again with: npx inalia auth login', 'authentication')
   }
 }
 
