@@ -5,7 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createErrorReporting, sanitizeSentryEvent } from '../src/telemetry/sentry'
 
 const client = vi.hoisted(() => ({ init: vi.fn(), captureException: vi.fn(), close: vi.fn() }))
-vi.mock('@sentry/node', () => ({
+vi.mock('@sentry/node', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@sentry/node')>(),
+  startInactiveSpan: vi.fn(() => ({
+    spanContext: () => ({ traceId: '1234567890abcdef1234567890abcdef', spanId: '1234567890abcdef' }),
+    setStatus: vi.fn(), end: vi.fn(),
+  })),
   NodeClient: vi.fn(function () { return client }),
   defaultStackParser: vi.fn(),
   createTransport: vi.fn((options, execute) => ({ execute })),
@@ -20,7 +25,7 @@ describe('Sentry error reporting', () => {
     expect(vi.mocked(NodeClient).mock.calls[0][0]).toMatchObject({
       dsn, integrations: [], includeServerName: false, includeLocalVariables: false,
       sendClientReports: false, enableOpenTelemetrySetup: false, enableRuntimeChannelInjection: false,
-      tracesSampleRate: 0, tracePropagationTargets: [], maxBreadcrumbs: 0,
+      tracesSampleRate: 0.1, tracePropagationTargets: [], maxBreadcrumbs: 0,
       dataCollection: { userInfo: false, cookies: false, httpHeaders: false, httpBodies: [], frameContextLines: 0, stackFrameVariables: false },
     })
     expect(client.init).toHaveBeenCalledOnce()
@@ -33,7 +38,7 @@ describe('Sentry error reporting', () => {
     const error = new Error('private')
     client.captureException.mockImplementationOnce(() => { throw new Error('offline') })
     expect(() => Effect.runSync(errors.report(error, 'authentication'))).not.toThrow()
-    expect(client.captureException).toHaveBeenCalledWith(error)
+    expect(client.captureException).toHaveBeenCalledWith(error, undefined, expect.anything())
     const beforeSend = vi.mocked(NodeClient).mock.calls[0][0].beforeSend!
     expect(beforeSend({} as ErrorEvent, {})).toMatchObject({ tags: { command: 'auth login', stage: 'authentication' } })
   })

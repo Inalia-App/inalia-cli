@@ -1,6 +1,6 @@
 import type { ErrorEvent } from '@sentry/node'
 import type { Command, ErrorReporting, Stage } from './types'
-import { createTransport, defaultStackParser, NodeClient } from '@sentry/node'
+import { createTransport, defaultStackParser, NodeClient, Scope, spanToBaggageHeader, spanToTraceHeader, startInactiveSpan, withScope } from '@sentry/node'
 import { dirname, relative } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
@@ -39,7 +39,9 @@ export function createErrorReporting(dsn: string, command: Command, signal: Abor
     sendClientReports: false,
     enableOpenTelemetrySetup: false,
     enableRuntimeChannelInjection: false,
-    tracesSampleRate: 0,
+    tracesSampleRate: 0.1,
+    // Streaming bypasses the transaction privacy allowlist below.
+    traceLifecycle: 'static',
     transport: options => createTransport(options, async (request) => {
       const response = await fetch(options.url, {
         method: 'POST',
@@ -58,14 +60,65 @@ export function createErrorReporting(dsn: string, command: Command, signal: Abor
       }
     }),
     beforeSend: event => sanitizeSentryEvent(event, command, stage),
+    beforeSendTransaction: event => ({
+      type: 'transaction',
+      event_id: event.event_id,
+      timestamp: event.timestamp,
+      start_timestamp: event.start_timestamp,
+      transaction: command,
+      release: `inalia@${packageJSON.version}`,
+      environment: 'production',
+      platform: 'node',
+      contexts: { trace: safeTrace(event.contexts?.trace) },
+      spans: event.spans?.map(span => ({
+        trace_id: span.trace_id, span_id: span.span_id, parent_span_id: span.parent_span_id,
+        start_timestamp: span.start_timestamp, timestamp: span.timestamp,
+        op: 'http.client', description: 'Inalia API request', status: span.status, data: {},
+      })),
+      tags: { source: 'cli', command },
+    }),
   })
   client.init()
+  const scope = new Scope()
+  scope.setClient(client)
+  const root = startInactiveSpan({ name: command, op: 'cli.command', scope, parentSpan: null })
+  const rootContext = root.spanContext()
+  scope.setContext('trace', { trace_id: rootContext.traceId, span_id: rootContext.spanId, op: 'cli.command' })
   return {
+    traceRequest: () => {
+      const span = startInactiveSpan({ name: 'Inalia API request', op: 'http.client', scope, parentSpan: root })
+      const baggage = withScope(scope, () => spanToBaggageHeader(span))
+      return {
+        headers: { 'sentry-trace': spanToTraceHeader(span), ...(baggage ? { baggage } : {}) },
+        end: (status) => {
+          span.setStatus(status === undefined || status >= 400
+            ? { code: 2, message: status === undefined ? 'unavailable' : status >= 500 ? 'internal_error' : 'invalid_argument' }
+            : { code: 1 })
+          if (status === undefined || status >= 500)
+            root.setStatus({ code: 2, message: 'internal_error' })
+          span.end()
+        },
+      }
+    },
     report: (error, currentStage) => Effect.try(() => {
       stage = currentStage
-      client.captureException(error)
+      root.setStatus({ code: 2, message: 'internal_error' })
+      client.captureException(error, undefined, scope)
     }).pipe(Effect.ignore),
-    close: () => Effect.tryPromise(() => client.close(timeout)).pipe(Effect.asVoid, Effect.ignore),
+    close: () => Effect.tryPromise(() => {
+      root.end()
+      return client.close(timeout)
+    }).pipe(Effect.asVoid, Effect.ignore),
+  }
+}
+
+function safeTrace(trace: Record<string, unknown> | undefined) {
+  if (!trace || typeof trace.trace_id !== 'string' || !/^[a-f0-9]{32}$/.test(trace.trace_id)
+    || typeof trace.span_id !== 'string' || !/^[a-f0-9]{16}$/.test(trace.span_id))
+    return undefined
+  return {
+    trace_id: trace.trace_id, span_id: trace.span_id, op: 'cli.command',
+    ...(['ok', 'internal_error', 'unavailable'].includes(String(trace.status)) ? { status: String(trace.status) } : {}),
   }
 }
 
@@ -94,7 +147,7 @@ export function sanitizeSentryEvent(event: ErrorEvent, command: Command, stage: 
     release: `inalia@${packageJSON.version}`,
     environment: 'production',
     tags: { source: 'cli', command, stage, platform: process.platform, arch: process.arch },
-    contexts: { runtime: { name: 'node', version: process.versions.node } },
+    contexts: { runtime: { name: 'node', version: process.versions.node }, trace: safeTrace(event.contexts?.trace) },
     exception: {
       values: [{
         type: ['Error', 'TypeError', 'ReferenceError', 'RangeError', 'SyntaxError'].includes(event.exception?.values?.[0]?.type || '')

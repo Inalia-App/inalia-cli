@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { optional } from '../src/effects'
 import { CliError } from '../src/errors'
 import { atomicWrite, Dependencies, Files, Http } from '../src/services'
+import { RequestTracing } from '../src/telemetry/tracing'
 import { run } from './effect'
 
 vi.mock('nypm', () => ({ addDependency: vi.fn() }))
@@ -64,8 +65,9 @@ describe('Effect service boundaries', () => {
     expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
   })
 
-  it('aborts the actual fetch when its fiber is interrupted', async () => {
+  it('aborts the actual fetch and ends its trace when its fiber is interrupted', async () => {
     let signal: AbortSignal | undefined
+    const end = vi.fn()
     await run(Effect.gen(function* () {
       const started = yield* Deferred.make<void>()
       vi.stubGlobal('fetch', vi.fn((_url: string, options: RequestInit) => new Promise((_resolve, reject) => {
@@ -73,11 +75,26 @@ describe('Effect service boundaries', () => {
         signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
         Deferred.doneUnsafe(started, Effect.void)
       })))
+      const tracing = yield* RequestTracing
+      tracing.register(() => ({ headers: {}, end }))
       const http = yield* Http
-      const fiber = yield* http.request('https://inalia.example/api/me').pipe(Effect.forkChild)
+      const fiber = yield* http.request('https://api.inalia.app/api/me').pipe(Effect.forkChild)
       yield* Deferred.await(started)
       yield* Fiber.interrupt(fiber)
     }))
     expect(signal?.aborted).toBe(true)
+    expect(end).toHaveBeenCalledExactlyOnceWith(undefined)
+  })
+
+  it('does not let optional tracing failures break HTTP requests', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}')))
+    await run(Effect.gen(function* () {
+      const tracing = yield* RequestTracing
+      const http = yield* Http
+      tracing.register(() => { throw new Error('SDK unavailable') })
+      expect((yield* http.request('https://api.inalia.app/api/me')).status).toBe(200)
+      tracing.register(() => ({ headers: {}, end: () => { throw new Error('SDK unavailable') } }))
+      expect((yield* http.request('https://api.inalia.app/api/me')).status).toBe(200)
+    }))
   })
 })
