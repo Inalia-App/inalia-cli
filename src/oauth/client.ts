@@ -4,11 +4,11 @@ import { Buffer } from 'node:buffer'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import { dirname } from 'node:path'
-import { Clock, Deferred, Effect, Schema } from 'effect'
+import { Clock, Context, Deferred, Effect, Layer, Schema } from 'effect'
 import { CliError, hasCode } from '../errors'
 import { Files, Http, Terminal } from '../services'
 import { oauthPage } from './page'
-import { credentialPath, deleteCredentials, endpointEffect, normalizeEndpoint, readCredentials, saveCredentials } from './store'
+import { endpointEffect, normalizeEndpoint, OAuthStore } from './store'
 
 export interface LoginOptions {
   endpoint?: string
@@ -176,7 +176,8 @@ export const login = (options: LoginOptions = {}) => Effect.scoped(Effect.gen(fu
     body: new URLSearchParams({ grant_type: 'authorization_code', client_id: client.client_id, redirect_uri: redirectUri, code, code_verifier: verifier }),
   })
   const credentials = { client_id: client.client_id, token_endpoint: tokenEndpoint, ...yield* tokenData(data, scopes) }
-  yield* withCredentialLock(endpoint, saveCredentials(endpoint, credentials))
+  const store = yield* OAuthStore
+  yield* withCredentialLock(endpoint, store.save(endpoint, credentials))
 }))
 
 // A filesystem lock is still necessary: fibers in other processes also rotate
@@ -184,7 +185,8 @@ export const login = (options: LoginOptions = {}) => Effect.scoped(Effect.gen(fu
 export const withCredentialLock = <A, E, R>(endpoint: string, action: Effect.Effect<A, E, R>) => Effect.scoped(Effect.gen(function* () {
   endpoint = yield* endpointEffect(endpoint)
   const files = yield* Files
-  const lock = `${credentialPath(endpoint)}.lock`
+  const store = yield* OAuthStore
+  const lock = `${yield* store.path(endpoint)}.lock`
   yield* files.mkdir(dirname(lock), { recursive: true, mode: 0o700 })
   for (let attempt = 0; attempt < 100; attempt++) {
     const acquired = yield* Effect.acquireRelease(
@@ -206,11 +208,12 @@ export const withCredentialLock = <A, E, R>(endpoint: string, action: Effect.Eff
 
 export const accessToken = Effect.fn('oauth.accessToken')(function* (endpoint: string) {
   endpoint = yield* endpointEffect(endpoint)
-  const credentials = yield* readCredentials(endpoint)
+  const store = yield* OAuthStore
+  const credentials = yield* store.read(endpoint)
   if (credentials.expires_at > (yield* Clock.currentTimeMillis) + 60000)
     return credentials.access_token
   return yield* withCredentialLock(endpoint, Effect.gen(function* () {
-    const current = yield* readCredentials(endpoint)
+    const current = yield* store.read(endpoint)
     if (current.expires_at > (yield* Clock.currentTimeMillis) + 60000)
       return current.access_token
     // Once rotation starts, persist the replacement before honoring a signal.
@@ -222,7 +225,7 @@ export const accessToken = Effect.fn('oauth.accessToken')(function* (endpoint: s
         body: new URLSearchParams({ grant_type: 'refresh_token', client_id: current.client_id, refresh_token: current.refresh_token }),
       })
       const updated = { ...current, ...yield* tokenData(data, current.scopes) }
-      yield* saveCredentials(endpoint, updated)
+      yield* store.save(endpoint, updated)
       return updated.access_token
     }))
   }))
@@ -230,18 +233,34 @@ export const accessToken = Effect.fn('oauth.accessToken')(function* (endpoint: s
 
 export const logout = Effect.fn('oauth.logout')(function* (endpoint = 'https://api.inalia.app') {
   endpoint = yield* endpointEffect(endpoint)
+  const store = yield* OAuthStore
   yield* Effect.gen(function* () {
     yield* accessToken(endpoint)
     yield* withCredentialLock(endpoint, Effect.gen(function* () {
-      const current = yield* readCredentials(endpoint)
+      const current = yield* store.read(endpoint)
       const http = yield* Http
       const response = yield* http.request(`${endpoint}/api/slidev/logout`, {
         method: 'POST', headers: { Authorization: `Bearer ${current.access_token}` }, json: false,
       })
       if (!response.ok)
         return yield* Effect.fail(new CliError('Remote revocation failed', 'authentication'))
-    }).pipe(Effect.ensuring(deleteCredentials(endpoint).pipe(Effect.orDie))))
-  }).pipe(Effect.catch(() => deleteCredentials(endpoint).pipe(Effect.andThen(
+    }).pipe(Effect.ensuring(store.remove(endpoint).pipe(Effect.orDie))))
+  }).pipe(Effect.catch(() => store.remove(endpoint).pipe(Effect.andThen(
     Effect.fail(new CliError('Remote revocation failed. Local credentials were removed; ask your Inalia administrator to revoke the authorization.', 'authentication')),
   ))))
 })
+
+export class OAuth extends Context.Service<OAuth, {
+  login: (options?: LoginOptions) => Effect.Effect<void, CliError>
+  accessToken: (endpoint: string) => Effect.Effect<string, CliError>
+  logout: (endpoint?: string) => Effect.Effect<void, CliError>
+}>()('inalia/OAuth') {}
+
+export const OAuthLive = Layer.effect(OAuth, Effect.gen(function* () {
+  const context = yield* Effect.context<Files | Http | Terminal | OAuthStore>()
+  return {
+    login: options => login(options).pipe(Effect.provideContext(context)),
+    accessToken: endpoint => accessToken(endpoint).pipe(Effect.provideContext(context)),
+    logout: endpoint => logout(endpoint).pipe(Effect.provideContext(context)),
+  }
+}))

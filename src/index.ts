@@ -4,8 +4,9 @@ import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import { Cause, Effect } from 'effect'
 import { CliError as ParserError } from 'effect/cli'
+import { AppLive } from './app'
 import { run } from './commands'
-import { ServicesLive, Terminal } from './services'
+import { Terminal } from './services'
 
 const program = run(process.argv.slice(2)).pipe(
   Effect.tapCause((cause) => {
@@ -17,7 +18,7 @@ const program = run(process.argv.slice(2)).pipe(
       return Effect.void
     return Terminal.use(terminal => terminal.error(error instanceof Error ? error.message : String(error)))
   }),
-  Effect.provide(ServicesLive),
+  Effect.provide(AppLive),
   Effect.provide(NodeServices.layer),
 )
 

@@ -1,22 +1,28 @@
-import { Effect, Fiber } from 'effect'
+import { Effect, Fiber, Layer } from 'effect'
 import { TestClock } from 'effect/testing'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { createAnalytics } from '../src/telemetry/posthog'
-import { createProviders as createProvidersEffect } from '../src/telemetry/providers'
-import { createErrorReporting } from '../src/telemetry/sentry'
-import { promise, run } from './effect'
+import { createProviders as createProvidersEffect, TelemetryFactories } from '../src/telemetry/providers'
+import { run } from './effect'
 
-const createProviders = promise(createProvidersEffect)
+const analytics = { identify: vi.fn(), capture: vi.fn(), close: vi.fn() }
+const errors = { report: vi.fn(), close: vi.fn() }
+const createAnalytics = vi.fn()
+const createErrorReporting = vi.fn()
 
-const analytics = vi.hoisted(() => ({ identify: vi.fn(), capture: vi.fn(), close: vi.fn() }))
-const errors = vi.hoisted(() => ({ report: vi.fn(), close: vi.fn() }))
-vi.mock('../src/telemetry/posthog', () => ({ createAnalytics: vi.fn() }))
-vi.mock('../src/telemetry/sentry', () => ({ createErrorReporting: vi.fn() }))
+const Factories = Layer.succeed(TelemetryFactories, {
+  analytics: () => Effect.succeed(createAnalytics),
+  errors: () => Effect.succeed(createErrorReporting),
+})
+
+const createProviders = (...args: Parameters<typeof createProvidersEffect>) =>
+  run(createProvidersEffect(...args).pipe(Effect.provide(Factories)))
+
 const settings = { posthogApiKey: 'phc_test', posthogHost: 'https://eu.i.posthog.com', sentryDsn: 'https://public@sentry.example.com/1' }
+
 beforeEach(() => {
   vi.resetAllMocks()
-  vi.mocked(createAnalytics).mockReturnValue(analytics)
-  vi.mocked(createErrorReporting).mockReturnValue(errors)
+  createAnalytics.mockReturnValue(analytics)
+  createErrorReporting.mockReturnValue(errors)
   analytics.close.mockReturnValue(Effect.void)
   errors.close.mockReturnValue(Effect.void)
 })
@@ -24,7 +30,7 @@ beforeEach(() => {
 describe('telemetry provider composition', () => {
   it('initializes adapters with only relevant configuration and a shared abort signal', async () => {
     const providers = await createProviders(settings, 'cli:uuid', 'auth login')
-    const signal = vi.mocked(createAnalytics).mock.calls[0][2]
+    const signal = createAnalytics.mock.calls[0][2]
     expect(createAnalytics).toHaveBeenCalledWith({ apiKey: settings.posthogApiKey, host: settings.posthogHost }, 'cli:uuid', signal, 1000)
     expect(createErrorReporting).toHaveBeenCalledWith(settings.sentryDsn, 'auth login', signal, 1000)
     expect(providers.analytics).toBe(analytics)
@@ -47,7 +53,7 @@ describe('telemetry provider composition', () => {
   })
 
   it.each(['posthog', 'sentry'] as const)('isolates %s initialization failures', async (provider) => {
-    const factory = provider === 'posthog' ? vi.mocked(createAnalytics) : vi.mocked(createErrorReporting)
+    const factory = provider === 'posthog' ? createAnalytics : createErrorReporting
     factory.mockImplementationOnce(() => { throw new Error('offline') })
     const providers = await createProviders(settings, 'cli:uuid', 'auth login')
     expect(providers.analytics).toBe(provider === 'posthog' ? undefined : analytics)
@@ -60,7 +66,7 @@ describe('telemetry provider composition', () => {
     errors.close.mockReturnValue(Effect.never)
     await run(Effect.scoped(Effect.gen(function* () {
       const providers = yield* createProvidersEffect(settings, 'cli:uuid', 'auth login')
-      const signal = vi.mocked(createAnalytics).mock.calls[0][2]
+      const signal = createAnalytics.mock.calls[0][2]
       const closing = yield* providers.close().pipe(Effect.forkChild)
       yield* TestClock.adjust('999 millis')
       expect(signal.aborted).toBe(false)
@@ -69,7 +75,7 @@ describe('telemetry provider composition', () => {
       yield* TestClock.adjust('1 millis')
       yield* Fiber.join(closing)
       expect(signal.aborted).toBe(true)
-    })).pipe(Effect.provide(TestClock.layer())))
+    })).pipe(Effect.provide(Factories), Effect.provide(TestClock.layer())))
   })
 
   it('still closes the other adapter if shutdown throws or rejects', async () => {

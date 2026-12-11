@@ -1,8 +1,7 @@
 import { gunzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createProviders as createProvidersEffect } from '../src/telemetry/providers'
-import { promise, run } from './effect'
-const createProviders = promise(createProvidersEffect)
+import { createProviders } from '../src/telemetry/providers'
+import { run } from './effect'
 
 function decode(body: RequestInit['body'], headers: RequestInit['headers']): string {
   const encoding = new Headers(headers).get('content-encoding')
@@ -21,11 +20,11 @@ describe('real SDK delivery with mocked HTTP', () => {
       requests.push({ url, body: decode(options.body, options.headers) })
       return new Response('{"status":1}', { status: 200 })
     }))
-    const providers = await createProviders({
+    const providers = await run(createProviders({
       posthogApiKey: 'phc_test',
       posthogHost: 'https://eu.i.posthog.com',
       sentryDsn: 'https://public@sentry.example.com/1',
-    }, 'cli:00000000-0000-4000-8000-000000000001', 'auth login')
+    }, 'cli:00000000-0000-4000-8000-000000000001', 'auth login'))
     expect(requests).toHaveLength(0)
     await run(providers.analytics!.capture('cli_command_started', {
       source: 'cli', cli_version: '0.1.3', node_version: '22.12.0', platform: 'linux', arch: 'x64',

@@ -5,15 +5,15 @@ import process from 'node:process'
 import { Cause, Effect, Exit } from 'effect'
 import { CliConfig, CliError as ParserError, Command, Flag, GlobalFlag } from 'effect/cli'
 import packageJSON from '../package.json' with { type: 'json' }
-import { cliEndpoint, connect, connectionEnv } from './connection'
+import { connectionEnv, Connections } from './connection'
 import { mergeInaliaEnv } from './env'
 import { CliError, hasCode } from './errors'
 import { addInaliaAddon } from './frontmatter'
-import { login, logout } from './oauth/client'
+import { OAuth } from './oauth/client'
 import { Dependencies, Files, Terminal } from './services'
-import { fetchUsername, listTalks } from './talks'
-import { startTelemetry } from './telemetry'
-import { configPath, environmentOverride, readPreference, savePreference } from './telemetry/preferences'
+import { Talks } from './talks'
+import { TelemetryService } from './telemetry'
+import { TelemetryPreferences } from './telemetry/preferences'
 
 const readEnvFile = Effect.gen(function* () {
   const files = yield* Files
@@ -24,14 +24,16 @@ const readEnvFile = Effect.gen(function* () {
 const selectTalk = Effect.fn('commands.selectTalk')(function* (telemetry: Telemetry) {
   const files = yield* Files
   const terminal = yield* Terminal
+  const connections = yield* Connections
+  const talksService = yield* Talks
   const content = yield* readEnvFile
   yield* telemetry.stage('authentication')
-  const connection = yield* connect(content, terminal.info)
+  const connection = yield* connections.connect(content, terminal.info)
   yield* telemetry.identify(connection)
   const { endpoint, token, auth } = connection
   yield* telemetry.stage('talk_list')
-  const username = yield* fetchUsername(endpoint, token, auth)
-  const talks = yield* listTalks(endpoint, username, token, auth)
+  const username = yield* talksService.fetchUsername(endpoint, token, auth)
+  const talks = yield* talksService.listTalks(endpoint, username, token, auth)
   if (!talks.length) {
     yield* terminal.warn('No talks found. Create a talk in Inalia, then run this command again.')
     return 'skipped' as const
@@ -52,7 +54,8 @@ const selectTalk = Effect.fn('commands.selectTalk')(function* (telemetry: Teleme
 
 export const runCommand = <E, R>(command: CommandName, action: (telemetry: Telemetry) => Effect.Effect<Outcome | void, E, R>) =>
   Effect.scoped(Effect.gen(function* () {
-    const telemetry = yield* startTelemetry(command)
+    const telemetryService = yield* TelemetryService
+    const telemetry = yield* telemetryService.start(command)
     return yield* action(telemetry).pipe(Effect.onExit(exit => Exit.isSuccess(exit)
       ? telemetry.finish(exit.value || 'success', undefined)
       : telemetry.finish(Cause.hasInterruptsOnly(exit.cause) ? 'cancelled' : 'failed', Cause.hasInterruptsOnly(exit.cause) ? undefined : Cause.squash(exit.cause))))
@@ -63,17 +66,21 @@ const authLogin = Command.make('login', {
   readOnly: Flag.Boolean('read-only').pipe(Flag.withDefault(false), Flag.withoutNegation, Flag.withDescription('Request live read access without permission to start talks')),
 }, options => runCommand('auth login', telemetry => Effect.gen(function* () {
   const terminal = yield* Terminal
+  const connections = yield* Connections
+  const oauth = yield* OAuth
   yield* telemetry.stage('authentication')
-  yield* login({ endpoint: cliEndpoint(), open: options.open, readOnly: options.readOnly, onUrl: terminal.info })
+  yield* oauth.login({ endpoint: yield* connections.cliEndpoint, open: options.open, readOnly: options.readOnly, onUrl: terminal.info })
   yield* telemetry.identify()
   yield* terminal.success('Signed in. Run npx inalia talk select to connect your deck.')
 }))).pipe(Command.withDescription('Sign in to Inalia (credentials stay outside the deck)'))
 
 const authLogout = Command.make('logout', {}, () => runCommand('auth logout', telemetry => Effect.gen(function* () {
   const terminal = yield* Terminal
+  const connections = yield* Connections
+  const oauth = yield* OAuth
   yield* telemetry.stage('authentication')
   yield* telemetry.identify()
-  yield* logout(cliEndpoint())
+  yield* oauth.logout(yield* connections.cliEndpoint)
   yield* terminal.success('Signed out of Inalia.')
 }))).pipe(Command.withDescription('Revoke the current authorization and remove local credentials'))
 
@@ -135,18 +142,20 @@ const talkSelect = Command.make('select', {}, () => runCommand('talk select', te
 
 const telemetryStatus = Command.make('status', {}, () => Effect.gen(function* () {
   const terminal = yield* Terminal
-  const stored = yield* readPreference()
-  const override = environmentOverride()
+  const preferences = yield* TelemetryPreferences
+  const stored = yield* preferences.read()
+  const override = yield* preferences.environmentOverride
   yield* terminal.info(`Stored telemetry: ${stored ? stored.enabled ? 'enabled' : 'disabled' : 'not configured'}`)
   yield* terminal.info(`Effective telemetry: ${override ?? stored?.enabled ? 'enabled' : 'disabled'}${override !== undefined ? ' (environment override)' : ''}`)
-  yield* terminal.info(`Preference file: ${configPath()}`)
+  yield* terminal.info(`Preference file: ${yield* preferences.configPath}`)
 })).pipe(Command.withDescription('Show stored and effective telemetry preferences'))
 
 const preferenceCommand = (command: 'enable' | 'disable' | 'reset', enabled: boolean | undefined) => Command.make(command, {}, () => Effect.gen(function* () {
   const terminal = yield* Terminal
-  yield* savePreference(enabled)
+  const preferences = yield* TelemetryPreferences
+  yield* preferences.save(enabled)
   yield* terminal.success(enabled === undefined ? 'Telemetry preference cleared. You will be asked on the next interactive command.' : `Telemetry ${enabled ? 'enabled' : 'disabled'}.`)
-  if (environmentOverride() !== undefined)
+  if ((yield* preferences.environmentOverride) !== undefined)
     yield* terminal.info('An environment override is active; it does not change the stored preference.')
 })).pipe(Command.withDescription(`${command === 'reset' ? 'Forget' : command === 'enable' ? 'Enable' : 'Disable'} usage analytics and error reporting`))
 

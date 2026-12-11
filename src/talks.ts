@@ -1,5 +1,5 @@
 import type { Connection } from './connection'
-import { Effect, Schema } from 'effect'
+import { Context, Effect, Layer, Schema } from 'effect'
 import { CliError } from './errors'
 import { Http } from './services'
 
@@ -10,7 +10,7 @@ export const Talk = Schema.Struct({
 })
 export type Talk = typeof Talk.Type
 const Account = Schema.Struct({ data: Schema.Struct({ username: Schema.String.check(Schema.isPattern(/\S/)) }) })
-const Talks = Schema.Struct({ data: Schema.Array(Talk) })
+const TalksResponse = Schema.Struct({ data: Schema.Array(Talk) })
 
 function accountUrl(endpoint: string, path: string) {
   return Effect.try({
@@ -46,8 +46,21 @@ export const fetchUsername = Effect.fn('talks.fetchUsername')(function* (endpoin
 export const listTalks = Effect.fn('talks.listTalks')(function* (endpoint: string, username: string, apiKey: string, auth: Connection['auth'] = 'token') {
   const url = yield* accountUrl(endpoint, `${auth === 'oauth' ? 'slidev/' : ''}${encodeURIComponent(username.trim())}/talks`)
   const response = yield* request(url, apiKey, 'Could not list talks. Check your connection, permissions, and account access.')
-  const talks = yield* Schema.decodeUnknownEffect(Talks)(response).pipe(
+  const talks = yield* Schema.decodeUnknownEffect(TalksResponse)(response).pipe(
     Effect.mapError(() => new CliError('Unexpected talk list response. Check your Inalia server version.', 'connection')),
   )
   return talks.data
 })
+
+export class Talks extends Context.Service<Talks, {
+  fetchUsername: (endpoint: string, apiKey: string, auth?: Connection['auth']) => Effect.Effect<string, CliError>
+  listTalks: (endpoint: string, username: string, apiKey: string, auth?: Connection['auth']) => Effect.Effect<readonly Talk[], CliError>
+}>()('inalia/Talks') {}
+
+export const TalksLive = Layer.effect(Talks, Effect.gen(function* () {
+  const context = yield* Effect.context<Http>()
+  return {
+    fetchUsername: (endpoint, apiKey, auth) => fetchUsername(endpoint, apiKey, auth).pipe(Effect.provideContext(context)),
+    listTalks: (endpoint, username, apiKey, auth) => listTalks(endpoint, username, apiKey, auth).pipe(Effect.provideContext(context)),
+  }
+}))

@@ -2,23 +2,27 @@ import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { get } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Cause, Deferred, Effect, Exit, Fiber } from 'effect'
+import { Cause, Deferred, Effect, Exit, Fiber, Layer } from 'effect'
 import { TestClock } from 'effect/testing'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CliError } from '../src/errors'
 import { accessToken, login, withCredentialLock } from '../src/oauth/client'
-import { credentialPath, readCredentials, saveCredentials } from '../src/oauth/store'
-import { Files, Http } from '../src/services'
-import { run } from './effect'
+import { credentialPath, OAuthStoreLive, readCredentials, saveCredentials } from '../src/oauth/store'
+import { Files, FilesLive, Http } from '../src/services'
+import { envLayer, run } from './effect'
 
 const endpoint = 'https://inalia.example'
 let directory: string
+
+const storeLayer = () => {
+  const env = envLayer({ XDG_CONFIG_HOME: directory })
+  return Layer.mergeAll(env, OAuthStoreLive.pipe(Layer.provide(Layer.mergeAll(FilesLive, env))))
+}
+
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), 'inalia-lifecycle-'))
-  vi.stubEnv('XDG_CONFIG_HOME', directory)
 })
 afterEach(async () => {
-  vi.unstubAllEnvs()
   await rm(directory, { recursive: true, force: true })
 })
 
@@ -46,7 +50,7 @@ describe('scoped OAuth resources', () => {
       callback = authorization.searchParams.get('redirect_uri')!
       expect(yield* Effect.promise(() => requestStatus(callback))).toBe(400)
       yield* Fiber.interrupt(fiber)
-    })))
+    })).pipe(Effect.provide(storeLayer())))
     await expect(requestStatus(callback)).rejects.toThrow()
   })
 
@@ -61,7 +65,7 @@ describe('scoped OAuth resources', () => {
       yield* TestClock.adjust('3 minutes')
       const exit = yield* Effect.exit(Fiber.join(fiber))
       expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toContain('login timed out')
-    })).pipe(Effect.provide(TestClock.layer())))
+    })).pipe(Effect.provide(storeLayer()), Effect.provide(TestClock.layer())))
     await expect(requestStatus(callback)).rejects.toThrow()
   })
 
@@ -73,23 +77,25 @@ describe('scoped OAuth resources', () => {
       callback = JSON.parse(String(options?.body)).redirect_uris[0]
       return Effect.fail(new CliError('Registration failed', 'authentication'))
     }
-    await expect(run(login({ endpoint, open: false }).pipe(Effect.provideService(Http, { request })))).rejects.toThrow('Could not reach Inalia authentication')
+    await expect(run(login({ endpoint, open: false }).pipe(Effect.provide(storeLayer()), Effect.provideService(Http, { request })))).rejects.toThrow('Could not reach Inalia authentication')
     await expect(requestStatus(callback)).rejects.toThrow()
   })
 
   it('releases credential locks on failure and interruption', async () => {
-    await expect(run(withCredentialLock(endpoint, Effect.fail(new CliError('Failed', 'authentication'))))).rejects.toThrow('Failed')
-    await expect(stat(`${credentialPath(endpoint)}.lock`)).rejects.toMatchObject({ code: 'ENOENT' })
+    const lock = `${credentialPath(endpoint, directory)}.lock`
+    await expect(run(withCredentialLock(endpoint, Effect.fail(new CliError('Failed', 'authentication'))).pipe(Effect.provide(storeLayer())))).rejects.toThrow('Failed')
+    await expect(stat(lock)).rejects.toMatchObject({ code: 'ENOENT' })
     await run(Effect.gen(function* () {
       const started = yield* Deferred.make<void>()
       const fiber = yield* withCredentialLock(endpoint, Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))).pipe(Effect.forkChild)
       yield* Deferred.await(started)
       yield* Fiber.interrupt(fiber)
-    }))
-    await expect(stat(`${credentialPath(endpoint)}.lock`)).rejects.toMatchObject({ code: 'ENOENT' })
+    }).pipe(Effect.provide(storeLayer())))
+    await expect(stat(lock)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
   it('interrupts a waiting lock acquisition without removing another owner’s lock', async () => {
+    const lock = `${credentialPath(endpoint, directory)}.lock`
     await run(Effect.gen(function* () {
       const started = yield* Deferred.make<void>()
       const owner = yield* withCredentialLock(endpoint, Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))).pipe(Effect.forkChild)
@@ -99,11 +105,11 @@ describe('scoped OAuth resources', () => {
       yield* Effect.sleep('20 millis')
       yield* Fiber.interrupt(waiter)
       const files = yield* Files
-      yield* files.stat(`${credentialPath(endpoint)}.lock`)
+      yield* files.stat(lock)
       expect(action).not.toHaveBeenCalled()
       yield* Fiber.interrupt(owner)
-    }))
-    await expect(stat(`${credentialPath(endpoint)}.lock`)).rejects.toMatchObject({ code: 'ENOENT' })
+    }).pipe(Effect.provide(storeLayer())))
+    await expect(stat(lock)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
   it('persists rotated refresh tokens before honoring interruption', async () => {
@@ -125,7 +131,7 @@ describe('scoped OAuth resources', () => {
       yield* Deferred.succeed(release, undefined)
       yield* Fiber.join(interrupt)
       expect((yield* readCredentials(endpoint)).refresh_token).toBe('rotated')
-    }))
-    await expect(stat(`${credentialPath(endpoint)}.lock`)).rejects.toMatchObject({ code: 'ENOENT' })
+    }).pipe(Effect.provide(storeLayer())))
+    await expect(stat(`${credentialPath(endpoint, directory)}.lock`)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 })

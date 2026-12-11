@@ -1,16 +1,17 @@
-import type { Files, Http } from '../services'
+import type { Scope } from 'effect'
 import type { Connection } from '../connection'
 import type { EventProperties } from './events'
 import type { Command, Outcome, Stage } from './types'
 import { randomUUID } from 'node:crypto'
 import process from 'node:process'
-import { Effect } from 'effect'
+import { Context, Effect, Layer } from 'effect'
 import packageJSON from '../../package.json' with { type: 'json' }
 import { ignoreOptional, optional } from '../effects'
 import { errorCategory } from '../errors'
-import { destinations } from './destinations'
-import { resolveAnalyticsUserId } from './identity'
-import { consent } from './preferences'
+import { TelemetryDestinations } from './destinations'
+import { TelemetryIdentity } from './identity'
+import { TelemetryPreferences } from './preferences'
+import { TelemetryProviders } from './providers'
 
 export interface Telemetry {
   identify: (connection?: Connection) => Effect.Effect<void>
@@ -22,20 +23,21 @@ const disabled: Telemetry = { identify: () => Effect.void, stage: () => Effect.v
 
 export const startTelemetry = Effect.fn('telemetry.start')(function* (command: Command) {
   return yield* Effect.gen(function* () {
-    const settings = destinations()
+    const settings = yield* TelemetryDestinations
     if (!settings.posthogApiKey && !settings.sentryDsn)
       return disabled
-    const preference = yield* consent()
+    const preferences = yield* TelemetryPreferences
+    const preference = yield* preferences.consent()
     if (!preference.enabled || !preference.installationId)
       return disabled
-    const { createProviders } = yield* Effect.tryPromise(() => import('./providers'))
-    const providers = yield* createProviders(settings, `cli:${preference.installationId}`, command)
+    const providersService = yield* TelemetryProviders
+    const identity = yield* TelemetryIdentity
+    const providers = yield* providersService.create(settings, `cli:${preference.installationId}`, command)
     const started = performance.now()
     const common: EventProperties = {
       source: 'cli', cli_version: packageJSON.version, node_version: process.versions.node,
       platform: process.platform, arch: process.arch, command, invocation_id: randomUUID(),
     }
-    const context = yield* Effect.context<Files | Http>()
     let stage: Stage = 'command'
     let finished = false
     yield* Effect.suspend(() => providers.analytics?.capture('cli_command_started', common) ?? Effect.void).pipe(ignoreOptional)
@@ -43,7 +45,7 @@ export const startTelemetry = Effect.fn('telemetry.start')(function* (command: C
       identify: connection => Effect.gen(function* () {
         if (!providers.analytics || finished)
           return
-        const userId = yield* resolveAnalyticsUserId(connection).pipe(Effect.provideContext(context))
+        const userId = yield* identity.resolveUserId(connection)
         if (userId !== undefined && !finished)
           yield* providers.analytics.identify(userId)
       }).pipe(ignoreOptional),
@@ -67,3 +69,14 @@ export const startTelemetry = Effect.fn('telemetry.start')(function* (command: C
     return telemetry
   }).pipe(optional(disabled))
 })
+
+export class TelemetryService extends Context.Service<TelemetryService, {
+  start: (command: Command) => Effect.Effect<Telemetry, never, Scope.Scope>
+}>()('inalia/TelemetryService') {}
+
+export const TelemetryServiceLive = Layer.effect(TelemetryService, Effect.gen(function* () {
+  const context = yield* Effect.context<TelemetryDestinations | TelemetryPreferences | TelemetryProviders | TelemetryIdentity>()
+  return {
+    start: command => startTelemetry(command).pipe(Effect.provideContext(context)),
+  }
+}))

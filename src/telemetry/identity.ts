@@ -1,19 +1,20 @@
 import type { Connection } from '../connection'
-import { Clock, Effect, Schema } from 'effect'
-import { optional } from '../effects'
+import { Clock, Context, Effect, Layer, Schema } from 'effect'
 import { cliEndpoint } from '../connection'
-import { readCredentials } from '../oauth/store'
-import { Http } from '../services'
+import { optional } from '../effects'
+import { OAuthStore } from '../oauth/store'
+import { Env, Http } from '../services'
 
 const Account = Schema.Struct({ data: Schema.Struct({ id: Schema.Number.check(Schema.isInt(), Schema.isGreaterThan(0)) }) })
 
 export const resolveAnalyticsUserId = Effect.fn('telemetry.identity')(function* (connection?: Connection) {
   return yield* Effect.gen(function* () {
-    const endpoint = connection?.endpoint ?? cliEndpoint()
+    const endpoint = connection?.endpoint ?? (yield* cliEndpoint)
     // Never link self-hosted IDs or refresh credentials for telemetry.
     if (new URL(endpoint).origin !== 'https://api.inalia.app')
       return undefined
-    const credentials = connection ? undefined : yield* readCredentials(endpoint)
+    const store = yield* OAuthStore
+    const credentials = connection ? undefined : yield* store.read(endpoint)
     if (!connection && (!credentials || credentials.expires_at <= (yield* Clock.currentTimeMillis)))
       return undefined
     const token = connection?.token ?? credentials!.access_token
@@ -28,3 +29,14 @@ export const resolveAnalyticsUserId = Effect.fn('telemetry.identity')(function* 
     return Number.isSafeInteger(account.data.id) ? account.data.id : undefined
   }).pipe(optional(undefined))
 })
+
+export class TelemetryIdentity extends Context.Service<TelemetryIdentity, {
+  resolveUserId: (connection?: Connection) => Effect.Effect<number | undefined>
+}>()('inalia/TelemetryIdentity') {}
+
+export const TelemetryIdentityLive = Layer.effect(TelemetryIdentity, Effect.gen(function* () {
+  const context = yield* Effect.context<Env | Http | OAuthStore>()
+  return {
+    resolveUserId: connection => resolveAnalyticsUserId(connection).pipe(Effect.provideContext(context)),
+  }
+}))

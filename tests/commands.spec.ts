@@ -1,29 +1,48 @@
 import { Cause, Effect, Exit, Layer } from 'effect'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { run as cliRun } from '../src/commands'
-import { connect } from '../src/connection'
+import { Connections } from '../src/connection'
 import { CliError } from '../src/errors'
-import { login, logout } from '../src/oauth/client'
+import { OAuth } from '../src/oauth/client'
 import { Dependencies, Files, Terminal } from '../src/services'
-import { fetchUsername, listTalks } from '../src/talks'
-import { startTelemetry } from '../src/telemetry'
-import { readPreference, savePreference } from '../src/telemetry/preferences'
+import { Talks } from '../src/talks'
+import { TelemetryService } from '../src/telemetry'
+import { TelemetryPreferences } from '../src/telemetry/preferences'
 import { run as runEffect } from './effect'
 
-const telemetry = vi.hoisted(() => ({ identify: vi.fn(), stage: vi.fn(), finish: vi.fn() }))
-vi.mock('../src/telemetry', () => ({ startTelemetry: vi.fn() }))
-vi.mock('../src/telemetry/preferences', () => ({
-  configPath: () => '/config/inalia/config.json',
-  environmentOverride: () => undefined,
-  readPreference: vi.fn(),
-  savePreference: vi.fn(),
-}))
-vi.mock('../src/oauth/client', () => ({ login: vi.fn(), logout: vi.fn() }))
-vi.mock('../src/connection', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/connection')>(),
-  connect: vi.fn(),
-}))
-vi.mock('../src/talks', () => ({ fetchUsername: vi.fn(), listTalks: vi.fn() }))
+const telemetry = {
+  identify: vi.fn(),
+  stage: vi.fn(),
+  finish: vi.fn(),
+}
+
+const telemetryService = {
+  start: vi.fn<typeof TelemetryService.Service.start>(),
+}
+
+const preferences = {
+  read: vi.fn<typeof TelemetryPreferences.Service.read>(),
+  save: vi.fn<typeof TelemetryPreferences.Service.save>(),
+  consent: vi.fn<typeof TelemetryPreferences.Service.consent>(),
+  configPath: Effect.succeed('/config/inalia/config.json'),
+  environmentOverride: Effect.succeed(undefined),
+}
+
+const oauth = {
+  login: vi.fn<typeof OAuth.Service.login>(),
+  accessToken: vi.fn<typeof OAuth.Service.accessToken>(),
+  logout: vi.fn<typeof OAuth.Service.logout>(),
+}
+
+const connections = {
+  cliEndpoint: Effect.succeed('https://dev.example'),
+  connect: vi.fn<typeof Connections.Service.connect>(),
+}
+
+const talks = {
+  fetchUsername: vi.fn<typeof Talks.Service.fetchUsername>(),
+  listTalks: vi.fn<typeof Talks.Service.listTalks>(),
+}
 
 const files = {
   read: vi.fn<typeof Files.Service.read>(),
@@ -58,21 +77,24 @@ const TestServices = Layer.mergeAll(
   Layer.succeed(Files, files),
   Layer.succeed(Terminal, terminal),
   Layer.succeed(Dependencies, dependencies),
+  Layer.succeed(OAuth, oauth),
+  Layer.succeed(Connections, connections),
+  Layer.succeed(Talks, talks),
+  Layer.succeed(TelemetryService, telemetryService),
+  Layer.succeed(TelemetryPreferences, preferences),
 )
 
 const run = (...args: string[]) => runEffect(Effect.exit(cliRun(args).pipe(Effect.provide(TestServices))))
 
 beforeEach(() => {
   vi.resetAllMocks()
-  vi.unstubAllEnvs()
-  vi.stubEnv('INALIA_ENDPOINT', 'https://dev.example')
-  vi.mocked(startTelemetry).mockReturnValue(Effect.succeed(telemetry))
+  telemetryService.start.mockReturnValue(Effect.succeed(telemetry))
   telemetry.identify.mockReturnValue(Effect.void)
   telemetry.stage.mockReturnValue(Effect.void)
   telemetry.finish.mockReturnValue(Effect.void)
-  vi.mocked(login).mockReturnValue(Effect.succeed(undefined))
-  vi.mocked(logout).mockReturnValue(Effect.void)
-  vi.mocked(savePreference).mockReturnValue(Effect.succeed(undefined))
+  oauth.login.mockReturnValue(Effect.void)
+  oauth.logout.mockReturnValue(Effect.void)
+  preferences.save.mockReturnValue(Effect.succeed(undefined))
   files.access.mockReturnValue(Effect.void)
   files.write.mockReturnValue(Effect.void)
   files.read.mockImplementation(path => Effect.succeed(path.endsWith('slides.md') ? '---\ntheme: default\n---\n' : '# Keep\nOTHER=value\n'))
@@ -81,31 +103,31 @@ beforeEach(() => {
     fn.mockReturnValue(Effect.void)
   terminal.select.mockReturnValue(Effect.succeed('7'))
   terminal.spinner.mockReturnValue({ start: vi.fn(), message: vi.fn(), stop: vi.fn() })
-  vi.mocked(connect).mockReturnValue(Effect.succeed({ endpoint: 'https://dev.example', token: 'oauth-secret', auth: 'oauth' }))
-  vi.mocked(fetchUsername).mockReturnValue(Effect.succeed('owner'))
-  vi.mocked(listTalks).mockReturnValue(Effect.succeed([{ number: 7, title: 'Talk' }]))
+  connections.connect.mockReturnValue(Effect.succeed({ endpoint: 'https://dev.example', token: 'oauth-secret', auth: 'oauth' }))
+  talks.fetchUsername.mockReturnValue(Effect.succeed('owner'))
+  talks.listTalks.mockReturnValue(Effect.succeed([{ number: 7, title: 'Talk' }]))
 })
 
 describe('CLI commands', () => {
   it('moves sign-in under auth and preserves login options', async () => {
     expect(Exit.isSuccess(await run('auth', 'login', '--no-open', '--read-only'))).toBe(true)
-    expect(login).toHaveBeenCalledWith({ endpoint: 'https://dev.example', open: false, readOnly: true, onUrl: expect.any(Function) })
+    expect(oauth.login).toHaveBeenCalledWith({ endpoint: 'https://dev.example', open: false, readOnly: true, onUrl: expect.any(Function) })
     expect(telemetry.identify).toHaveBeenCalledWith()
-    expect(vi.mocked(login).mock.invocationCallOrder[0]).toBeLessThan(telemetry.identify.mock.invocationCallOrder[0])
+    expect(oauth.login.mock.invocationCallOrder[0]).toBeLessThan(telemetry.identify.mock.invocationCallOrder[0])
   })
 
   it('moves sign-out under auth', async () => {
     expect(Exit.isSuccess(await run('auth', 'logout'))).toBe(true)
-    expect(logout).toHaveBeenCalledWith('https://dev.example')
+    expect(oauth.logout).toHaveBeenCalledWith('https://dev.example')
     expect(telemetry.identify).toHaveBeenCalledWith()
-    expect(telemetry.identify.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(logout).mock.invocationCallOrder[0])
+    expect(telemetry.identify.mock.invocationCallOrder[0]).toBeLessThan(oauth.logout.mock.invocationCallOrder[0])
   })
 
   it('selects a talk using OAuth and persists only deck configuration', async () => {
     expect(Exit.isSuccess(await run('talk', 'select'))).toBe(true)
     expect(telemetry.identify).toHaveBeenCalledWith({ endpoint: 'https://dev.example', token: 'oauth-secret', auth: 'oauth' })
-    expect(fetchUsername).toHaveBeenCalledWith('https://dev.example', 'oauth-secret', 'oauth')
-    expect(listTalks).toHaveBeenCalledWith('https://dev.example', 'owner', 'oauth-secret', 'oauth')
+    expect(talks.fetchUsername).toHaveBeenCalledWith('https://dev.example', 'oauth-secret', 'oauth')
+    expect(talks.listTalks).toHaveBeenCalledWith('https://dev.example', 'owner', 'oauth-secret', 'oauth')
     expect(files.write).toHaveBeenCalledWith(expect.stringContaining('.env'), expect.stringContaining('VITE_INALIA_TALK_NUMBER="7"'), { mode: 0o600 })
     const saved = files.write.mock.calls[0][1]
     expect(saved).toContain('# Keep\nOTHER=value')
@@ -118,7 +140,7 @@ describe('CLI commands', () => {
 
   it('runs the shared selection in explicit setup and updates slides', async () => {
     expect(Exit.isSuccess(await run('slidev', 'setup'))).toBe(true)
-    expect(connect).toHaveBeenCalledTimes(1)
+    expect(connections.connect).toHaveBeenCalledTimes(1)
     expect(files.write).toHaveBeenCalledWith(expect.stringContaining('slides.md'), expect.stringContaining('slidev-addon-inalia'))
   })
 
@@ -139,9 +161,9 @@ describe('CLI commands', () => {
     if (scenario === 'cancel')
       terminal.select.mockReturnValue(Effect.succeed(Symbol('cancel')))
     if (scenario === 'empty')
-      vi.mocked(listTalks).mockReturnValue(Effect.succeed([]))
+      talks.listTalks.mockReturnValue(Effect.succeed([]))
     if (scenario === 'failure')
-      vi.mocked(listTalks).mockReturnValue(Effect.fail(new CliError('Unavailable', 'connection')))
+      talks.listTalks.mockReturnValue(Effect.fail(new CliError('Unavailable', 'connection')))
     const exit = await run('talk', 'select')
     expect(Exit.isFailure(exit)).toBe(scenario === 'failure')
     expect(files.write).not.toHaveBeenCalled()
@@ -150,15 +172,15 @@ describe('CLI commands', () => {
   it.each([['login'], ['logout'], ['select-talk'], ['setup'], ['slidev', 'setup', '--endpoint', 'https://other.example']])('rejects obsolete commands or options: %j', async (...args) => {
     const exit = await run(...args)
     expect(Exit.isFailure(exit)).toBe(true)
-    expect(login).not.toHaveBeenCalled()
+    expect(oauth.login).not.toHaveBeenCalled()
     expect(files.write).not.toHaveBeenCalled()
-    expect(startTelemetry).not.toHaveBeenCalled()
+    expect(telemetryService.start).not.toHaveBeenCalled()
   })
 
   it('tracks setup only once and distinguishes dependency-install partial success', async () => {
     dependencies.install.mockReturnValue(Effect.fail(new CliError('offline', 'dependency')))
     expect(Exit.isSuccess(await run('slidev', 'setup'))).toBe(true)
-    expect(startTelemetry).toHaveBeenCalledExactlyOnceWith('slidev setup')
+    expect(telemetryService.start).toHaveBeenCalledExactlyOnceWith('slidev setup')
     expect(telemetry.finish).toHaveBeenCalledWith('partial', undefined)
     expect(telemetry.stage).toHaveBeenLastCalledWith('dependency_install')
   })
@@ -168,39 +190,39 @@ describe('CLI commands', () => {
     if (outcome === 'cancelled')
       terminal.select.mockReturnValue(Effect.succeed(Symbol('cancel')))
     if (outcome === 'skipped')
-      vi.mocked(listTalks).mockReturnValue(Effect.succeed([]))
+      talks.listTalks.mockReturnValue(Effect.succeed([]))
     if (outcome === 'failed')
-      vi.mocked(listTalks).mockReturnValue(Effect.fail(error))
+      talks.listTalks.mockReturnValue(Effect.fail(error))
     await run('talk', 'select')
     expect(telemetry.finish).toHaveBeenCalledWith(outcome, outcome === 'failed' ? error : undefined)
   })
 
   it.each([['enable', true], ['disable', false], ['reset', undefined]] as const)('manages %s without prompting or sending telemetry', async (command, enabled) => {
     expect(Exit.isSuccess(await run('telemetry', command))).toBe(true)
-    expect(savePreference).toHaveBeenCalledExactlyOnceWith(enabled)
-    expect(startTelemetry).not.toHaveBeenCalled()
+    expect(preferences.save).toHaveBeenCalledExactlyOnceWith(enabled)
+    expect(telemetryService.start).not.toHaveBeenCalled()
   })
 
   it('shows telemetry status without initializing providers', async () => {
-    vi.mocked(readPreference).mockReturnValue(Effect.succeed({ enabled: false }))
+    preferences.read.mockReturnValue(Effect.succeed({ enabled: false }))
     expect(Exit.isSuccess(await run('telemetry', 'status'))).toBe(true)
     expect(terminal.info).toHaveBeenCalledWith('Stored telemetry: disabled')
     expect(terminal.info).toHaveBeenCalledWith('Effective telemetry: disabled')
-    expect(startTelemetry).not.toHaveBeenCalled()
+    expect(telemetryService.start).not.toHaveBeenCalled()
   })
 
   it.each([['--help'], ['--version'], ['auth', '--help'], ['talk', 'select', '--help'], ['auth', 'login', '--unknown']])('does not start telemetry for help, version, or invalid options: %j', async (...args) => {
     const output = vi.spyOn(console, 'log').mockImplementation(() => {})
     await run(...args)
-    expect(startTelemetry).not.toHaveBeenCalled()
+    expect(telemetryService.start).not.toHaveBeenCalled()
     output.mockRestore()
   })
 
   it('shows help instead of starting setup without a command', async () => {
     const output = vi.spyOn(console, 'log').mockImplementation(() => {})
     expect(Exit.isSuccess(await run())).toBe(true)
-    expect(connect).not.toHaveBeenCalled()
-    expect(startTelemetry).not.toHaveBeenCalled()
+    expect(connections.connect).not.toHaveBeenCalled()
+    expect(telemetryService.start).not.toHaveBeenCalled()
     expect(output).toHaveBeenCalledWith(expect.stringContaining('slidev'))
     output.mockRestore()
   })

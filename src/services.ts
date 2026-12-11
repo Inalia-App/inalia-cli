@@ -10,6 +10,16 @@ import { addDependency } from 'nypm'
 import { CliError } from './errors'
 
 // Native APIs and third-party SDKs stop here; application code composes Effects.
+export class Env extends Context.Service<Env, {
+  get: (name: string) => string | undefined
+  isTTY: () => boolean
+}>()('inalia/Env') {}
+
+export const EnvLive = Layer.succeed(Env, {
+  get: name => process.env[name],
+  isTTY: () => Boolean(process.stdin.isTTY && process.stdout.isTTY),
+})
+
 const fileOperation = <A>(action: () => Promise<A>) => Effect.tryPromise({
   try: action,
   catch: cause => new CliError(cause instanceof Error ? cause.message : 'Filesystem operation failed.', 'filesystem', cause),
@@ -116,7 +126,7 @@ export const DependenciesLive = Layer.succeed(Dependencies, {
   }).pipe(Effect.asVoid, Effect.uninterruptible),
 })
 
-export const ServicesLive = Layer.mergeAll(FilesLive, HttpLive, TerminalLive, DependenciesLive)
+export const ServicesLive = Layer.mergeAll(EnvLive, FilesLive, HttpLive, TerminalLive, DependenciesLive)
 
 // Atomic writes are shared by credentials and preferences. The entire commit is
 // uninterruptible: once started it either finishes or removes its temporary file.
