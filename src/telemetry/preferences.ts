@@ -78,7 +78,7 @@ export const consent = Effect.fn('preferences.consent')(function* (interactive?:
       return { enabled: false }
     const terminal = yield* Terminal
     const choice = yield* terminal.confirm({
-      message: 'Help improve Inalia by sharing usage statistics and error reports?', initialValue: false,
+      message: 'Help improve Inalia by sharing CLI and Slidev addon usage statistics and unexpected error reports? Authenticated usage is linked to your Inalia account.', initialValue: false,
     })
     if (typeof choice === 'symbol')
       return { enabled: false }
