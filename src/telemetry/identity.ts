@@ -1,32 +1,42 @@
 import type { Connection } from '../connection'
+import { Clock, Context, Effect, Layer, Schema } from 'effect'
 import { cliEndpoint } from '../connection'
-import { readCredentials } from '../oauth/store'
+import { optional } from '../effects'
+import { OAuthStore } from '../oauth/store'
+import { Env, Http } from '../services'
 
-export async function resolveAnalyticsUserId(connection?: Connection): Promise<number | undefined> {
-  try {
-    const endpoint = connection?.endpoint ?? cliEndpoint()
-    // IDs from self-hosted or development servers must not collide with production accounts.
+const Account = Schema.Struct({ data: Schema.Struct({ id: Schema.Number.check(Schema.isInt(), Schema.isGreaterThan(0)) }) })
+
+export const resolveAnalyticsUserId = Effect.fn('telemetry.identity')(function* (connection?: Connection) {
+  return yield* Effect.gen(function* () {
+    const endpoint = connection?.endpoint ?? (yield* cliEndpoint)
+    // Never link self-hosted IDs or refresh credentials for telemetry.
     if (new URL(endpoint).origin !== 'https://api.inalia.app')
       return undefined
-    // Telemetry must not refresh credentials or change the authentication lifecycle.
-    const credentials = connection ? undefined : await readCredentials(endpoint)
-    if (!connection && (!credentials || credentials.expires_at <= Date.now()))
+    const store = yield* OAuthStore
+    const credentials = connection ? undefined : yield* store.read(endpoint)
+    if (!connection && (!credentials || credentials.expires_at <= (yield* Clock.currentTimeMillis)))
       return undefined
     const token = connection?.token ?? credentials!.access_token
     const auth = connection?.auth ?? 'oauth'
-    const response = await fetch(`https://api.inalia.app/api/${auth === 'oauth' ? 'slidev/' : ''}me`, {
-      headers: { Authorization: `Bearer ${token.trim()}`, Accept: 'application/json' },
-      redirect: 'error',
-      signal: AbortSignal.timeout(1000),
+    const http = yield* Http
+    const response = yield* http.request(`https://api.inalia.app/api/${auth === 'oauth' ? 'slidev/' : ''}me`, {
+      headers: { Authorization: `Bearer ${token.trim()}` }, timeout: 1000,
     })
     if (!response.ok)
       return undefined
-    const data = await response.json() as { data?: { id?: unknown } }
-    if (typeof data.data?.id === 'number' && Number.isSafeInteger(data.data.id) && data.data.id > 0)
-      return data.data.id
+    const account = yield* Schema.decodeUnknownEffect(Account)(response.data)
+    return Number.isSafeInteger(account.data.id) ? account.data.id : undefined
+  }).pipe(optional(undefined))
+})
+
+export class TelemetryIdentity extends Context.Service<TelemetryIdentity, {
+  resolveUserId: (connection?: Connection) => Effect.Effect<number | undefined>
+}>()('inalia/TelemetryIdentity') {}
+
+export const TelemetryIdentityLive = Layer.effect(TelemetryIdentity, Effect.gen(function* () {
+  const context = yield* Effect.context<Env | Http | OAuthStore>()
+  return {
+    resolveUserId: connection => resolveAnalyticsUserId(connection).pipe(Effect.provideContext(context)),
   }
-  catch {
-    // Account linking is optional and must never affect authentication or commands.
-  }
-  return undefined
-}
+}))

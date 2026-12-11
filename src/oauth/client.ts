@@ -1,46 +1,43 @@
+import type { Server } from 'node:http'
 import type { Credentials } from './store'
 import { Buffer } from 'node:buffer'
-import { spawn } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { mkdir, rm, stat } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { dirname } from 'node:path'
-import process from 'node:process'
-import { CliError } from '../errors'
+import { Clock, Context, Deferred, Effect, Layer, Schema } from 'effect'
+import { CliError, hasCode } from '../errors'
+import { Files, Http, Terminal } from '../services'
 import { oauthPage } from './page'
-import { credentialPath, deleteCredentials, normalizeEndpoint, readCredentials, saveCredentials } from './store'
+import { endpointEffect, normalizeEndpoint, OAuthStore } from './store'
 
 export interface LoginOptions {
   endpoint?: string
   open?: boolean
   readOnly?: boolean
-  onUrl?: (message: string) => void
+  onUrl?: (message: string) => Effect.Effect<void>
 }
 
-interface AuthorizationMetadata {
-  issuer: string
-  authorization_endpoint: string
-  token_endpoint: string
-  registration_endpoint: string
-  code_challenge_methods_supported?: string[]
-}
-
-interface ClientRegistration {
-  client_id: string
-  token_endpoint_auth_method: string
-  client_secret?: string
-}
-
-interface TokenResponse {
-  access_token?: unknown
-  refresh_token?: unknown
-  token_type?: unknown
-  expires_in?: unknown
-  scope?: unknown
-}
+const AuthorizationMetadata = Schema.Struct({
+  issuer: Schema.String,
+  authorization_endpoint: Schema.String,
+  token_endpoint: Schema.String,
+  registration_endpoint: Schema.String,
+  code_challenge_methods_supported: Schema.Array(Schema.String),
+})
+const ClientRegistration = Schema.Struct({
+  client_id: Schema.NonEmptyString,
+  token_endpoint_auth_method: Schema.Literal('none'),
+  client_secret: Schema.optionalKey(Schema.Unknown),
+})
+const TokenResponse = Schema.Struct({
+  access_token: Schema.NonEmptyString,
+  refresh_token: Schema.NonEmptyString,
+  token_type: Schema.String,
+  expires_in: Schema.Finite.check(Schema.isGreaterThan(0)),
+  scope: Schema.String,
+})
 
 type TokenData = Pick<Credentials, 'access_token' | 'refresh_token' | 'expires_at' | 'scopes'>
-
 export const READ_SCOPE = 'slidev:read'
 export const PRESENT_SCOPE = 'slidev:present'
 
@@ -57,214 +54,213 @@ export function trustedUrl(value: string, endpoint: string): string {
   catch {}
   throw new CliError('OAuth endpoint must belong to the configured Inalia origin.', 'authentication')
 }
+const trusted = (value: string, endpoint: string) => Effect.try({ try: () => trustedUrl(value, endpoint), catch: error => error as CliError })
 
-async function jsonRequest<T>(url: string, options: RequestInit = {}): Promise<T> {
-  try {
-    const response = await fetch(url, {
-      ...options,
-      headers: { Accept: 'application/json', ...options.headers },
-      redirect: 'error',
-      signal: AbortSignal.timeout(15000),
-    })
-    if (!response.ok)
-      throw new CliError(`Inalia authentication failed (HTTP ${response.status}). Sign in again if access was revoked.`, 'authentication')
-    return await response.json() as T
-  }
-  catch (error) {
-    if (error instanceof CliError)
-      throw error
-    throw new CliError('Could not reach Inalia authentication. Check your connection and server configuration.', 'connection')
-  }
-}
+const jsonRequest = Effect.fn('oauth.request')(function* (url: string, options: RequestInit = {}) {
+  const http = yield* Http
+  const response = yield* http.request(url, options).pipe(Effect.mapError(() =>
+    new CliError('Could not reach Inalia authentication. Check your connection and server configuration.', 'connection')))
+  if (!response.ok)
+    return yield* Effect.fail(new CliError(`Inalia authentication failed (HTTP ${response.status}). Sign in again if access was revoked.`, 'authentication'))
+  return response.data
+})
 
-function tokenData(data: TokenResponse, requiredScopes: string[]): TokenData {
-  const scopes = typeof data.scope === 'string' ? data.scope.split(' ') : []
-  if (typeof data.access_token !== 'string' || !data.access_token
-    || typeof data.refresh_token !== 'string' || !data.refresh_token
-    || typeof data.token_type !== 'string' || data.token_type.toLowerCase() !== 'bearer'
-    || typeof data.expires_in !== 'number' || !Number.isFinite(data.expires_in) || data.expires_in <= 0
-    || !requiredScopes.every(scope => scopes.includes(scope))) {
-    throw new CliError('Inalia did not grant the requested Slidev permissions.', 'authentication')
-  }
+const tokenData = Effect.fn('oauth.tokenData')(function* (data: unknown, requiredScopes: readonly string[]) {
+  const invalid = () => new CliError('Inalia did not grant the requested Slidev permissions.', 'authentication')
+  const token = yield* Schema.decodeUnknownEffect(TokenResponse)(data).pipe(Effect.mapError(invalid))
+  const scopes = token.scope.split(' ')
+  if (token.token_type.toLowerCase() !== 'bearer' || !requiredScopes.every(scope => scopes.includes(scope)))
+    return yield* Effect.fail(invalid())
   return {
-    access_token: data.access_token,
-    refresh_token: data.refresh_token,
-    expires_at: Date.now() + data.expires_in * 1000,
+    access_token: token.access_token,
+    refresh_token: token.refresh_token,
+    expires_at: (yield* Clock.currentTimeMillis) + token.expires_in * 1000,
     scopes,
-  }
-}
+  } satisfies TokenData
+})
 
-function openBrowser(url: string): void {
-  const command = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'rundll32' : 'xdg-open'
-  const args = process.platform === 'win32' ? ['url.dll,FileProtocolHandler', url] : [url]
-  const child = spawn(command, args, { detached: true, stdio: 'ignore' })
-  child.on('error', () => {}) // The URL is always printed for manual opening.
-  child.unref()
-}
+const closeServer = (server: Server) => Effect.callback<void>((resume) => {
+  server.closeAllConnections()
+  server.close(() => resume(Effect.void))
+})
 
-export async function login({ endpoint = 'https://api.inalia.app', open = true, readOnly = false, onUrl = console.info }: LoginOptions = {}): Promise<void> {
-  endpoint = normalizeEndpoint(endpoint)
-  const metadata = await jsonRequest<AuthorizationMetadata>(`${endpoint}/.well-known/oauth-authorization-server`)
+export const login = (options: LoginOptions = {}) => Effect.scoped(Effect.gen(function* () {
+  let { endpoint = 'https://api.inalia.app' } = options
+  const { open = true, readOnly = false, onUrl } = options
+  endpoint = yield* endpointEffect(endpoint)
+  const terminal = yield* Terminal
+  const metadata = yield* jsonRequest(`${endpoint}/.well-known/oauth-authorization-server`).pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(AuthorizationMetadata)),
+    Effect.mapError(error => error instanceof CliError ? error : new CliError('Invalid Inalia OAuth metadata. PKCE S256 is required.', 'authentication')),
+  )
   if (metadata.issuer !== endpoint && metadata.issuer !== `${endpoint}/`)
-    throw new CliError('Unexpected OAuth issuer.', 'authentication')
-  const authorizationEndpoint = trustedUrl(metadata.authorization_endpoint, endpoint)
-  const tokenEndpoint = trustedUrl(metadata.token_endpoint, endpoint)
-  const registrationEndpoint = trustedUrl(metadata.registration_endpoint, endpoint)
-  if (!metadata.code_challenge_methods_supported?.includes('S256'))
-    throw new CliError('Inalia must support PKCE S256.', 'authentication')
+    return yield* Effect.fail(new CliError('Unexpected OAuth issuer.', 'authentication'))
+  const authorizationEndpoint = yield* trusted(metadata.authorization_endpoint, endpoint)
+  const tokenEndpoint = yield* trusted(metadata.token_endpoint, endpoint)
+  const registrationEndpoint = yield* trusted(metadata.registration_endpoint, endpoint)
+  if (!metadata.code_challenge_methods_supported.includes('S256'))
+    return yield* Effect.fail(new CliError('Inalia must support PKCE S256.', 'authentication'))
 
   const verifier = randomBytes(48).toString('base64url')
   const state = randomBytes(32).toString('base64url')
-  let settle!: { resolve: (code: string) => void, reject: (error: Error) => void }
-  const callback = new Promise<string>((resolve, reject) => {
-    settle = { resolve, reject }
+  const callback = yield* Deferred.make<string, CliError>()
+  const server = yield* Effect.acquireRelease(
+    Effect.sync(() => createServer((request, response) => {
+      response.setHeader('Cache-Control', 'no-store')
+      response.setHeader('Content-Type', 'text/html; charset=utf-8')
+      response.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+      response.setHeader('X-Content-Type-Options', 'nosniff')
+      response.setHeader('Referrer-Policy', 'no-referrer')
+      const url = new URL(request.url || '/', 'http://127.0.0.1')
+      const receivedState = Buffer.from(url.searchParams.get('state') || '')
+      const expectedState = Buffer.from(state)
+      if (request.method !== 'GET' || url.pathname !== '/callback'
+        || receivedState.length !== expectedState.length || !timingSafeEqual(receivedState, expectedState)) {
+        response.writeHead(400).end(oauthPage('invalid'))
+        return
+      }
+      if (url.searchParams.has('error')) {
+        response.writeHead(400).end(oauthPage('denied'))
+        Deferred.doneUnsafe(callback, Effect.fail(new CliError('Inalia authorization was denied.', 'authentication')))
+        return
+      }
+      const code = url.searchParams.get('code')
+      if (!code) {
+        response.writeHead(400).end(oauthPage('missing'))
+        return
+      }
+      response.end(oauthPage('received'))
+      Deferred.doneUnsafe(callback, Effect.succeed(code))
+    })),
+    closeServer,
+  )
+  yield* Effect.callback<void, CliError>((resume) => {
+    const onError = (cause: Error) => resume(Effect.fail(new CliError('Cannot start the Inalia OAuth callback server.', 'connection', cause)))
+    server.once('error', onError)
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', onError)
+      resume(Effect.void)
+    })
+    return Effect.sync(() => server.removeListener('error', onError))
   })
-  // Attach a rejection handler immediately, even while registration is pending.
-  void callback.catch(() => {})
-  const server = createServer((request, response) => {
-    response.setHeader('Cache-Control', 'no-store')
-    response.setHeader('Content-Type', 'text/html; charset=utf-8')
-    response.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
-    response.setHeader('X-Content-Type-Options', 'nosniff')
-    response.setHeader('Referrer-Policy', 'no-referrer')
-    const url = new URL(request.url || '/', 'http://127.0.0.1')
-    const receivedState = Buffer.from(url.searchParams.get('state') || '')
-    const expectedState = Buffer.from(state)
-    if (request.method !== 'GET' || url.pathname !== '/callback'
-      || receivedState.length !== expectedState.length || !timingSafeEqual(receivedState, expectedState)) {
-      response.writeHead(400).end(oauthPage('invalid'))
-      return
-    }
-    if (url.searchParams.has('error')) {
-      response.writeHead(400).end(oauthPage('denied'))
-      settle.reject(new CliError('Inalia authorization was denied.', 'authentication'))
-      return
-    }
-    const code = url.searchParams.get('code')
-    if (!code) {
-      response.writeHead(400).end(oauthPage('missing'))
-      return
-    }
-    response.end(oauthPage('received'))
-    settle.resolve(code)
+  // The timer is scoped too: registration failures and interruption cancel it.
+  yield* Deferred.fail(callback, new CliError('Inalia login timed out. Please try again.', 'authentication')).pipe(
+    Effect.delay('3 minutes'), Effect.forkScoped,
+  )
+  const address = server.address()
+  if (!address || typeof address === 'string')
+    return yield* Effect.fail(new CliError('Cannot start the Inalia OAuth callback server.', 'connection'))
+  const redirectUri = `http://127.0.0.1:${address.port}/callback`
+  const client = yield* jsonRequest(registrationEndpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ client_name: 'Inalia for Slidev', redirect_uris: [redirectUri], token_endpoint_auth_method: 'none' }),
+  }).pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(ClientRegistration)),
+    Effect.mapError(error => error instanceof CliError ? error : new CliError('Inalia must register a public OAuth client.', 'authentication')),
+  )
+  if (client.client_secret)
+    return yield* Effect.fail(new CliError('Inalia must register a public OAuth client.', 'authentication'))
+  const scopes = readOnly ? [READ_SCOPE] : [READ_SCOPE, PRESENT_SCOPE]
+  const authorization = new URL(authorizationEndpoint)
+  authorization.search = new URLSearchParams({
+    client_id: client.client_id, redirect_uri: redirectUri, response_type: 'code', scope: scopes.join(' '), state,
+    code_challenge: pkceChallenge(verifier), code_challenge_method: 'S256', prompt: 'consent',
+  }).toString()
+  yield* (onUrl ?? terminal.info)(`Open this URL to sign in to Inalia:\n${authorization.href}`)
+  if (open)
+    yield* terminal.openBrowser(authorization.href)
+  const code = yield* Deferred.await(callback)
+  const data = yield* jsonRequest(tokenEndpoint, {
+    method: 'POST',
+    body: new URLSearchParams({ grant_type: 'authorization_code', client_id: client.client_id, redirect_uri: redirectUri, code, code_verifier: verifier }),
   })
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject)
-      server.listen(0, '127.0.0.1', resolve)
-    })
-    timer = setTimeout(() => settle.reject(new CliError('Inalia login timed out. Please try again.', 'authentication')), 180000)
-    const address = server.address()
-    if (!address || typeof address === 'string')
-      throw new CliError('Cannot start the Inalia OAuth callback server.', 'connection')
-    const redirectUri = `http://127.0.0.1:${address.port}/callback`
-    const client = await jsonRequest<ClientRegistration>(registrationEndpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ client_name: 'Inalia for Slidev', redirect_uris: [redirectUri], token_endpoint_auth_method: 'none' }),
-    })
-    if (!client.client_id || client.token_endpoint_auth_method !== 'none' || client.client_secret)
-      throw new CliError('Inalia must register a public OAuth client.', 'authentication')
-    const scopes = readOnly ? [READ_SCOPE] : [READ_SCOPE, PRESENT_SCOPE]
-    const authorization = new URL(authorizationEndpoint)
-    authorization.search = new URLSearchParams({
-      client_id: client.client_id,
-      redirect_uri: redirectUri,
-      response_type: 'code',
-      scope: scopes.join(' '),
-      state,
-      code_challenge: pkceChallenge(verifier),
-      code_challenge_method: 'S256',
-      prompt: 'consent',
-    }).toString()
-    onUrl(`Open this URL to sign in to Inalia:\n${authorization.href}`)
-    if (open)
-      openBrowser(authorization.href)
-    const code = await callback
-    const data = await jsonRequest<TokenResponse>(tokenEndpoint, {
-      method: 'POST',
-      body: new URLSearchParams({ grant_type: 'authorization_code', client_id: client.client_id, redirect_uri: redirectUri, code, code_verifier: verifier }),
-    })
-    const credentials = { client_id: client.client_id, token_endpoint: tokenEndpoint, ...tokenData(data, scopes) }
-    await withCredentialLock(endpoint, () => saveCredentials(endpoint, credentials))
-  }
-  finally {
-    clearTimeout(timer)
-    server.closeAllConnections()
-    server.close()
-  }
-}
+  const credentials = { client_id: client.client_id, token_endpoint: tokenEndpoint, ...yield* tokenData(data, scopes) }
+  const store = yield* OAuthStore
+  yield* withCredentialLock(endpoint, store.save(endpoint, credentials))
+}))
 
-// Serialize refreshes across Slidev processes because refresh tokens rotate.
-async function withCredentialLock<T>(endpoint: string, action: () => Promise<T>): Promise<T> {
-  const lock = `${credentialPath(endpoint)}.lock`
-  await mkdir(dirname(lock), { recursive: true, mode: 0o700 })
+// A filesystem lock is still necessary: fibers in other processes also rotate
+// this refresh token. Acquisition and release cannot be interrupted halfway.
+export const withCredentialLock = <A, E, R>(endpoint: string, action: Effect.Effect<A, E, R>) => Effect.scoped(Effect.gen(function* () {
+  endpoint = yield* endpointEffect(endpoint)
+  const files = yield* Files
+  const store = yield* OAuthStore
+  const lock = `${yield* store.path(endpoint)}.lock`
+  yield* files.mkdir(dirname(lock), { recursive: true, mode: 0o700 })
   for (let attempt = 0; attempt < 100; attempt++) {
-    try {
-      await mkdir(lock, { mode: 0o700 })
-    }
-    catch (error) {
-      if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST'))
-        throw error
-      const info = await stat(lock).catch(() => null)
-      if (info && Date.now() - info.mtimeMs > 60000)
-        await rm(lock, { recursive: true, force: true })
-      await new Promise(resolve => setTimeout(resolve, 200))
-      continue
-    }
-    try {
-      return await action()
-    }
-    finally {
-      await rm(lock, { recursive: true, force: true })
-    }
+    const acquired = yield* Effect.acquireRelease(
+      files.mkdir(lock, { mode: 0o700 }),
+      () => files.remove(lock, true).pipe(Effect.orDie),
+    ).pipe(
+      Effect.as(true),
+      Effect.catch(error => hasCode(error, 'EEXIST') ? Effect.succeed(false) : Effect.fail(error)),
+    )
+    if (acquired)
+      return yield* action
+    const info = yield* files.stat(lock).pipe(Effect.catch(() => Effect.succeed(undefined)))
+    if (info && Date.now() - info.mtimeMs > 60000)
+      yield* files.remove(lock, true)
+    yield* Effect.sleep('200 millis')
   }
-  throw new CliError('Inalia credentials are busy. Try again shortly.', 'authentication')
-}
+  return yield* Effect.fail(new CliError('Inalia credentials are busy. Try again shortly.', 'authentication'))
+}))
 
-export async function accessToken(endpoint: string): Promise<string> {
-  endpoint = normalizeEndpoint(endpoint)
-  const credentials = await readCredentials(endpoint)
-  if (credentials.expires_at > Date.now() + 60000)
+export const accessToken = Effect.fn('oauth.accessToken')(function* (endpoint: string) {
+  endpoint = yield* endpointEffect(endpoint)
+  const store = yield* OAuthStore
+  const credentials = yield* store.read(endpoint)
+  if (credentials.expires_at > (yield* Clock.currentTimeMillis) + 60000)
     return credentials.access_token
-  return withCredentialLock(endpoint, async () => {
-    const current = await readCredentials(endpoint)
-    if (current.expires_at > Date.now() + 60000)
+  return yield* withCredentialLock(endpoint, Effect.gen(function* () {
+    const current = yield* store.read(endpoint)
+    if (current.expires_at > (yield* Clock.currentTimeMillis) + 60000)
       return current.access_token
-    const data = await jsonRequest<TokenResponse>(trustedUrl(current.token_endpoint, endpoint), {
-      method: 'POST',
-      body: new URLSearchParams({ grant_type: 'refresh_token', client_id: current.client_id, refresh_token: current.refresh_token }),
-    })
-    const updated = { ...current, ...tokenData(data, current.scopes) }
-    await saveCredentials(endpoint, updated)
-    return updated.access_token
-  })
-}
+    // Once rotation starts, persist the replacement before honoring a signal.
+    // Aborting after the server rotates but before saving would lose the session.
+    // The HTTP adapter still enforces its 15-second deadline.
+    return yield* Effect.uninterruptible(Effect.gen(function* () {
+      const data = yield* jsonRequest(yield* trusted(current.token_endpoint, endpoint), {
+        method: 'POST',
+        body: new URLSearchParams({ grant_type: 'refresh_token', client_id: current.client_id, refresh_token: current.refresh_token }),
+      })
+      const updated = { ...current, ...yield* tokenData(data, current.scopes) }
+      yield* store.save(endpoint, updated)
+      return updated.access_token
+    }))
+  }))
+})
 
-export async function logout(endpoint = 'https://api.inalia.app'): Promise<void> {
-  endpoint = normalizeEndpoint(endpoint)
-  try {
-    await accessToken(endpoint)
-    await withCredentialLock(endpoint, async () => {
-      try {
-        const current = await readCredentials(endpoint)
-        const response = await fetch(`${endpoint}/api/slidev/logout`, {
-          method: 'POST',
-          headers: { Accept: 'application/json', Authorization: `Bearer ${current.access_token}` },
-          redirect: 'error',
-          signal: AbortSignal.timeout(15000),
-        })
-        if (!response.ok)
-          throw new Error('Remote revocation failed')
-      }
-      finally {
-        await deleteCredentials(endpoint)
-      }
-    })
+export const logout = Effect.fn('oauth.logout')(function* (endpoint = 'https://api.inalia.app') {
+  endpoint = yield* endpointEffect(endpoint)
+  const store = yield* OAuthStore
+  yield* Effect.gen(function* () {
+    yield* accessToken(endpoint)
+    yield* withCredentialLock(endpoint, Effect.gen(function* () {
+      const current = yield* store.read(endpoint)
+      const http = yield* Http
+      const response = yield* http.request(`${endpoint}/api/slidev/logout`, {
+        method: 'POST', headers: { Authorization: `Bearer ${current.access_token}` }, json: false,
+      })
+      if (!response.ok)
+        return yield* Effect.fail(new CliError('Remote revocation failed', 'authentication'))
+    }).pipe(Effect.ensuring(store.remove(endpoint).pipe(Effect.orDie))))
+  }).pipe(Effect.catch(() => store.remove(endpoint).pipe(Effect.andThen(
+    Effect.fail(new CliError('Remote revocation failed. Local credentials were removed; ask your Inalia administrator to revoke the authorization.', 'authentication')),
+  ))))
+})
+
+export class OAuth extends Context.Service<OAuth, {
+  login: (options?: LoginOptions) => Effect.Effect<void, CliError>
+  accessToken: (endpoint: string) => Effect.Effect<string, CliError>
+  logout: (endpoint?: string) => Effect.Effect<void, CliError>
+}>()('inalia/OAuth') {}
+
+export const OAuthLive = Layer.effect(OAuth, Effect.gen(function* () {
+  const context = yield* Effect.context<Files | Http | Terminal | OAuthStore>()
+  return {
+    login: options => login(options).pipe(Effect.provideContext(context)),
+    accessToken: endpoint => accessToken(endpoint).pipe(Effect.provideContext(context)),
+    logout: endpoint => logout(endpoint).pipe(Effect.provideContext(context)),
   }
-  catch {
-    await deleteCredentials(endpoint)
-    throw new CliError('Remote revocation failed. Local credentials were removed; ask your Inalia administrator to revoke the authorization.', 'authentication')
-  }
-}
+}))

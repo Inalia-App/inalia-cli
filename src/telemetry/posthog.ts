@@ -1,4 +1,5 @@
 import type { Analytics } from './events'
+import { Effect } from 'effect'
 import { PostHog } from 'posthog-node'
 import { sanitizeProperties } from './events'
 
@@ -38,18 +39,13 @@ export function createAnalytics(settings: { apiKey: string, host: string }, inst
   })
   client.on('error', () => {})
   return {
-    identify(userId) {
+    identify: userId => Effect.sync(() => {
       if (Number.isSafeInteger(userId) && userId > 0)
         distinctId = `user:${userId}`
-    },
-    capture(event, properties) {
-      try {
-        client.capture({ distinctId, event, properties, options: { process_person_profile: false } })
-      }
-      catch {}
-    },
-    async close() {
-      await client.shutdown(timeout)
-    },
+    }),
+    capture: (event, properties) => Effect.try(() => {
+      client.capture({ distinctId, event, properties, options: { process_person_profile: false } })
+    }).pipe(Effect.ignore),
+    close: () => Effect.tryPromise(() => client.shutdown(timeout)).pipe(Effect.ignore),
   }
 }

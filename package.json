@@ -17,7 +17,7 @@
     "dist/**/*.mjs"
   ],
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=22.19.0"
   },
   "scripts": {
     "build": "tsdown",
@@ -29,10 +29,10 @@
   },
   "dependencies": {
     "@clack/prompts": "^0.11.0",
+    "@effect/platform-node": "^4.2.1",
     "@sentry/node": "^11.25.0",
-    "cac": "^6.7.14",
+    "effect": "^4.2.1",
     "nypm": "^0.4.0",
-    "ofetch": "^1.4.1",
     "posthog-node": "^6.8.4",
     "yaml": "^2.8.2"
   },

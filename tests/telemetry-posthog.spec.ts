@@ -1,3 +1,4 @@
+import { Effect } from 'effect'
 import { PostHog } from 'posthog-node'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sanitizeProperties } from '../src/telemetry/events'
@@ -22,7 +23,7 @@ describe('PostHog analytics', () => {
       enableExceptionAutocapture: false, enableLocalEvaluation: false, captureTracingHeaders: false,
       requestTimeout: 1000, fetchRetryCount: 0, captureMaxRetries: 0, flushInterval: 0, maxQueueSize: 50,
     })
-    await analytics.close()
+    await Effect.runPromise(analytics.close())
     expect(client.shutdown).toHaveBeenCalledWith(1000)
   })
 
@@ -40,16 +41,16 @@ describe('PostHog analytics', () => {
 
   it('links subsequent events without aliasing, profiles, or identity leaking across commands', () => {
     const analytics = create()
-    analytics.capture('cli_command_started', properties)
-    analytics.identify(42)
-    analytics.capture('cli_command_finished', { ...properties, outcome: 'success' })
+    Effect.runSync(analytics.capture('cli_command_started', properties))
+    Effect.runSync(analytics.identify(42))
+    Effect.runSync(analytics.capture('cli_command_finished', { ...properties, outcome: 'success' }))
     expect(client.capture.mock.calls.map(([event]) => event.distinctId)).toEqual(['cli:uuid', 'user:42'])
     expect(client.capture.mock.calls[1][0].options).toEqual({ process_person_profile: false })
     const beforeSend = vi.mocked(PostHog).mock.calls[0][1]!.beforeSend as (event: any) => any
     expect(beforeSend(client.capture.mock.calls[0][0]).distinctId).toBe('cli:uuid')
     expect(beforeSend(client.capture.mock.calls[1][0]).distinctId).toBe('user:42')
     expect(beforeSend({ event: 'cli_command_finished', distinctId: 'user:99', properties: {} })).toBeNull()
-    create().capture('cli_command_started', properties)
+    Effect.runSync(create().capture('cli_command_started', properties))
     expect(client.capture.mock.calls[2][0].distinctId).toBe('cli:uuid')
   })
 
@@ -75,6 +76,6 @@ describe('PostHog analytics', () => {
   it('swallows capture failures', () => {
     const analytics = create()
     client.capture.mockImplementationOnce(() => { throw new Error('offline') })
-    expect(() => analytics.capture('cli_command_started', properties)).not.toThrow()
+    expect(() => Effect.runSync(analytics.capture('cli_command_started', properties))).not.toThrow()
   })
 })

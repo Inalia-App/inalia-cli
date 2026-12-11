@@ -1,66 +1,93 @@
+import { Effect, Layer } from 'effect'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CliError } from '../src/errors'
 import { startTelemetry } from '../src/telemetry'
-import { resolveAnalyticsUserId } from '../src/telemetry/identity'
-import { consent } from '../src/telemetry/preferences'
-import { createProviders } from '../src/telemetry/providers'
+import { destinations, TelemetryDestinations } from '../src/telemetry/destinations'
+import { TelemetryIdentity } from '../src/telemetry/identity'
+import { TelemetryPreferences } from '../src/telemetry/preferences'
+import { TelemetryProviders } from '../src/telemetry/providers'
+import { run } from './effect'
 
-const analytics = vi.hoisted(() => ({ identify: vi.fn(), capture: vi.fn(), close: vi.fn() }))
-const errors = vi.hoisted(() => ({ report: vi.fn(), close: vi.fn() }))
-const close = vi.hoisted(() => vi.fn())
-vi.mock('../src/telemetry/identity', () => ({ resolveAnalyticsUserId: vi.fn() }))
-vi.mock('../src/telemetry/providers', () => ({ createProviders: vi.fn() }))
-vi.mock('../src/telemetry/preferences', () => ({ consent: vi.fn() }))
+const analytics = { identify: vi.fn(), capture: vi.fn(), close: vi.fn() }
+const errors = { report: vi.fn(), close: vi.fn() }
+const close = vi.fn()
+const consent = vi.fn<typeof TelemetryPreferences.Service.consent>()
+const createProviders = vi.fn<typeof TelemetryProviders.Service.create>()
+const resolveUserId = vi.fn<typeof TelemetryIdentity.Service.resolveUserId>()
+
+let configuredDestinations = {
+  posthogApiKey: 'phc_test', posthogHost: 'https://eu.i.posthog.com', sentryDsn: 'https://public@sentry.example.com/1',
+}
+
+const telemetryLayer = () => Layer.mergeAll(
+  Layer.succeed(TelemetryDestinations, configuredDestinations),
+  Layer.succeed(TelemetryPreferences, {
+    configPath: Effect.succeed('/config/inalia/config.json'),
+    environmentOverride: Effect.succeed(undefined),
+    read: () => Effect.succeed(undefined),
+    save: () => Effect.succeed(undefined),
+    consent,
+  }),
+  Layer.succeed(TelemetryProviders, { create: createProviders }),
+  Layer.succeed(TelemetryIdentity, { resolveUserId }),
+)
+
+const runTelemetry = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  run(effect.pipe(Effect.provide(telemetryLayer())) as Effect.Effect<A, E, never>)
 
 beforeEach(() => {
   vi.resetAllMocks()
-  vi.stubGlobal('__INALIA_TELEMETRY__', {
+  configuredDestinations = {
     posthogApiKey: 'phc_test', posthogHost: 'https://eu.i.posthog.com', sentryDsn: 'https://public@sentry.example.com/1',
-  })
-  vi.mocked(consent).mockResolvedValue({ enabled: true, installationId: '00000000-0000-4000-8000-000000000001' })
-  vi.mocked(createProviders).mockResolvedValue({ analytics, errors, close })
-  close.mockResolvedValue(undefined)
+  }
+  consent.mockReturnValue(Effect.succeed({ enabled: true, installationId: '00000000-0000-4000-8000-000000000001' }))
+  createProviders.mockReturnValue(Effect.succeed({ analytics, errors, close }))
+  resolveUserId.mockReturnValue(Effect.succeed(undefined))
+  for (const fn of [analytics.identify, analytics.capture, analytics.close, errors.report, errors.close, close])
+    fn.mockReturnValue(Effect.void)
 })
-afterEach(() => vi.unstubAllGlobals())
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
 
 describe('telemetry lifecycle', () => {
   it('does not ask for consent or load providers when destinations are unconfigured', async () => {
-    vi.stubGlobal('__INALIA_TELEMETRY__', { posthogApiKey: '', posthogHost: '', sentryDsn: '' })
-    await (await startTelemetry('auth login')).finish('success')
+    configuredDestinations = { posthogApiKey: '', posthogHost: '', sentryDsn: '' }
+    await runTelemetry(Effect.gen(function* () { yield* (yield* startTelemetry('auth login')).finish('success') }))
     expect(consent).not.toHaveBeenCalled()
     expect(createProviders).not.toHaveBeenCalled()
   })
 
-  it('does not initialize SDKs, discover accounts, capture an opt-out event, or report errors without consent', async () => {
-    vi.mocked(consent).mockResolvedValue({ enabled: false })
-    const telemetry = await startTelemetry('talk select')
-    await telemetry.identify()
-    await telemetry.finish('failed', new Error('secret'))
+  it('does not initialize SDKs, discover accounts, capture opt-out, or report errors without consent', async () => {
+    consent.mockReturnValue(Effect.succeed({ enabled: false }))
+    await runTelemetry(Effect.gen(function* () {
+      const telemetry = yield* startTelemetry('talk select')
+      yield* telemetry.identify()
+      yield* telemetry.finish('failed', new Error('secret'))
+    }))
     expect(createProviders).not.toHaveBeenCalled()
-    expect(resolveAnalyticsUserId).not.toHaveBeenCalled()
+    expect(resolveUserId).not.toHaveBeenCalled()
     expect(analytics.capture).not.toHaveBeenCalled()
     expect(errors.report).not.toHaveBeenCalled()
   })
 
   it.each(['success', 'partial', 'cancelled', 'skipped', 'failed'] as const)('records a single command with outcome %s', async (outcome) => {
-    const telemetry = await startTelemetry('slidev setup')
-    telemetry.stage('dependency_install')
-    await telemetry.finish(outcome)
-    await telemetry.finish(outcome)
-    expect(createProviders).toHaveBeenCalledWith(
-      expect.objectContaining({ posthogHost: 'https://eu.i.posthog.com' }),
-      'cli:00000000-0000-4000-8000-000000000001', 'slidev setup',
-    )
+    await runTelemetry(Effect.gen(function* () {
+      const telemetry = yield* startTelemetry('slidev setup')
+      yield* telemetry.stage('dependency_install')
+      yield* telemetry.finish(outcome)
+      yield* telemetry.finish(outcome)
+    }))
+    expect(createProviders).toHaveBeenCalledWith(expect.objectContaining({ posthogHost: 'https://eu.i.posthog.com' }), 'cli:00000000-0000-4000-8000-000000000001', 'slidev setup')
     expect(analytics.capture).toHaveBeenCalledTimes(2)
     const [started, finished] = analytics.capture.mock.calls
     expect(started[0]).toBe('cli_command_started')
     expect(finished[0]).toBe('cli_command_finished')
-    expect(finished[1]).toEqual(expect.objectContaining({
-      source: 'cli', command: 'slidev setup', outcome, stage: 'dependency_install', duration_ms: expect.any(Number),
-    }))
+    expect(finished[1]).toMatchObject({ source: 'cli', command: 'slidev setup', outcome, stage: 'dependency_install', duration_ms: expect.any(Number) })
     expect(finished[1].invocation_id).toBe(started[1].invocation_id)
     expect(finished[1].error_category).toBe(outcome === 'partial' ? 'dependency' : undefined)
-    expect(close).toHaveBeenCalledTimes(1)
+    expect(close).toHaveBeenCalledOnce()
     expect(errors.report).not.toHaveBeenCalled()
   })
 
@@ -71,9 +98,11 @@ describe('telemetry lifecycle', () => {
     [Object.assign(new Error('private host'), { code: 'ECONNREFUSED' }), 'connection', false],
     [new TypeError('secret token'), 'unexpected', true],
   ])('classifies errors without putting messages into PostHog', async (error, category, reported) => {
-    const telemetry = await startTelemetry('auth login')
-    telemetry.stage('authentication')
-    await telemetry.finish('failed', error)
+    await runTelemetry(Effect.gen(function* () {
+      const telemetry = yield* startTelemetry('auth login')
+      yield* telemetry.stage('authentication')
+      yield* telemetry.finish('failed', error)
+    }))
     expect(analytics.capture.mock.calls[1][1].error_category).toBe(category)
     expect(JSON.stringify(analytics.capture.mock.calls)).not.toContain('secret')
     expect(JSON.stringify(analytics.capture.mock.calls)).not.toContain('/private')
@@ -83,66 +112,87 @@ describe('telemetry lifecycle', () => {
   })
 
   it('links account identity only while the command is active', async () => {
-    vi.mocked(resolveAnalyticsUserId).mockResolvedValue(42)
+    resolveUserId.mockReturnValue(Effect.succeed(42))
     const connection = { endpoint: 'https://api.inalia.app', token: 'secret', auth: 'token' as const }
-    const telemetry = await startTelemetry('talk select')
-    await telemetry.identify(connection)
-    expect(resolveAnalyticsUserId).toHaveBeenCalledExactlyOnceWith(connection)
+    await runTelemetry(Effect.gen(function* () {
+      const telemetry = yield* startTelemetry('talk select')
+      yield* telemetry.identify(connection)
+      yield* telemetry.finish('success')
+      yield* telemetry.identify(connection)
+    }))
+    expect(resolveUserId).toHaveBeenCalledExactlyOnceWith(connection)
     expect(analytics.identify).toHaveBeenCalledExactlyOnceWith(42)
-    await telemetry.finish('success')
-    await telemetry.identify(connection)
-    expect(resolveAnalyticsUserId).toHaveBeenCalledTimes(1)
   })
 
   it('does not discover accounts when analytics initialization failed or is disabled', async () => {
-    vi.mocked(createProviders).mockResolvedValue({ analytics: undefined, errors, close })
-    const telemetry = await startTelemetry('talk select')
-    await telemetry.identify()
-    await telemetry.finish('failed', new TypeError('secret'))
-    expect(resolveAnalyticsUserId).not.toHaveBeenCalled()
+    createProviders.mockReturnValue(Effect.succeed({ analytics: undefined, errors, close }))
+    await runTelemetry(Effect.gen(function* () {
+      const telemetry = yield* startTelemetry('talk select')
+      yield* telemetry.identify()
+      yield* telemetry.finish('failed', new TypeError('secret'))
+    }))
+    expect(resolveUserId).not.toHaveBeenCalled()
     expect(errors.report).toHaveBeenCalledOnce()
     expect(close).toHaveBeenCalledOnce()
   })
 
   it('does not apply identity discovered after the command finishes', async () => {
     let resolve!: (value: number) => void
-    vi.mocked(resolveAnalyticsUserId).mockReturnValue(new Promise<number>((done) => { resolve = done }))
-    const telemetry = await startTelemetry('auth login')
-    const pending = telemetry.identify()
-    await telemetry.finish('success')
+    const pending = new Promise<number>((done) => { resolve = done })
+    resolveUserId.mockReturnValue(Effect.promise(() => pending))
+    const telemetry = await runTelemetry(startTelemetry('auth login'))
+    const identifying = run(telemetry.identify())
+    await run(telemetry.finish('success'))
     resolve(42)
-    await pending
+    await identifying
     expect(analytics.identify).not.toHaveBeenCalled()
   })
 
   it('ignores a failed identity lookup', async () => {
-    vi.mocked(resolveAnalyticsUserId).mockResolvedValue(undefined)
-    const telemetry = await startTelemetry('auth login')
-    await telemetry.identify()
+    await runTelemetry(Effect.gen(function* () {
+      const telemetry = yield* startTelemetry('auth login')
+      yield* telemetry.identify()
+      yield* telemetry.finish('success')
+    }))
     expect(analytics.identify).not.toHaveBeenCalled()
-    await telemetry.finish('success')
   })
 
-  it('still reports exceptions and closes providers when analytics capture fails', async () => {
-    const telemetry = await startTelemetry('auth login')
-    analytics.capture.mockImplementationOnce(() => { throw new Error('offline') })
-    await telemetry.finish('failed', new TypeError('secret'))
-    expect(errors.report).toHaveBeenCalledOnce()
-    expect(close).toHaveBeenCalledOnce()
-  })
-
-  it('still reports exceptions when the initial analytics capture fails', async () => {
-    analytics.capture.mockImplementationOnce(() => { throw new Error('offline') })
-    const telemetry = await startTelemetry('auth login')
-    await telemetry.finish('failed', new TypeError('secret'))
+  it.each([true, false])('still reports exceptions and closes providers when capture fails (initial=%s)', async (initial) => {
+    if (initial)
+      analytics.capture.mockReturnValueOnce(Effect.die(new Error('offline')))
+    const telemetry = await runTelemetry(startTelemetry('auth login'))
+    if (!initial)
+      analytics.capture.mockReturnValueOnce(Effect.die(new Error('offline')))
+    await run(telemetry.finish('failed', new TypeError('secret')))
     expect(errors.report).toHaveBeenCalledOnce()
     expect(close).toHaveBeenCalledOnce()
   })
 
   it('continues normally when provider initialization or delivery fails', async () => {
-    vi.mocked(createProviders).mockRejectedValueOnce(new Error('offline'))
-    await expect((await startTelemetry('auth login')).finish('success')).resolves.toBeUndefined()
-    close.mockRejectedValueOnce(new Error('offline'))
-    await expect((await startTelemetry('auth login')).finish('success')).resolves.toBeUndefined()
+    createProviders.mockReturnValueOnce(Effect.die(new Error('offline')))
+    await runTelemetry(Effect.gen(function* () { yield* (yield* startTelemetry('auth login')).finish('success') }))
+    close.mockReturnValueOnce(Effect.die(new Error('offline')))
+    await runTelemetry(Effect.gen(function* () { yield* (yield* startTelemetry('auth login')).finish('success') }))
+  })
+
+  it('finishes an interrupted command and closes providers through its scope', async () => {
+    await runTelemetry(Effect.scoped(Effect.gen(function* () {
+      yield* startTelemetry('auth login')
+    })))
+    expect(analytics.capture.mock.calls[1][1].outcome).toBe('cancelled')
+    expect(close).toHaveBeenCalledOnce()
+  })
+})
+
+describe('telemetry destinations', () => {
+  const bundled = {
+    posthogApiKey: 'phc_public',
+    posthogHost: 'https://eu.i.posthog.com',
+    sentryDsn: 'https://public@sentry.example.com/1',
+  }
+
+  it('returns the build-injected destinations directly', () => {
+    vi.stubGlobal('__INALIA_TELEMETRY__', bundled)
+    expect(destinations()).toBe(bundled)
   })
 })

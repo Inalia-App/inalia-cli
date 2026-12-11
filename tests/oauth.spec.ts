@@ -1,41 +1,56 @@
+import type { LoginOptions } from '../src/oauth/client'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
-// @vitest-environment node
 import { get } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Effect, Layer } from 'effect'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { accessToken, login, logout, pkceChallenge, trustedUrl } from '../src/oauth/client'
-import { credentialPath, normalizeEndpoint, readCredentials, saveCredentials } from '../src/oauth/store'
+import { accessToken as accessTokenEffect, login as loginEffect, logout as logoutEffect, pkceChallenge, trustedUrl } from '../src/oauth/client'
+import { credentialPath, normalizeEndpoint, OAuthStoreLive, readCredentials as readCredentialsEffect, saveCredentials as saveCredentialsEffect } from '../src/oauth/store'
+import { FilesLive, Http } from '../src/services'
+import { envLayer, run } from './effect'
 
 const endpoint = 'https://inalia.example'
+const request = vi.fn<typeof Http.Service.request>()
 let directory: string
 
+const testLayer = () => {
+  const env = envLayer({ XDG_CONFIG_HOME: directory })
+  const store = OAuthStoreLive.pipe(Layer.provide(Layer.mergeAll(FilesLive, env)))
+  return Layer.mergeAll(env, store, Layer.succeed(Http, { request }))
+}
+
+const withLayer = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  run(effect.pipe(Effect.provide(testLayer())) as Effect.Effect<A, E, never>)
+
+const accessToken = (value: string) => withLayer(accessTokenEffect(value))
+const logout = (value?: string) => withLayer(logoutEffect(value))
+const readCredentials = (value: string) => withLayer(readCredentialsEffect(value))
+const saveCredentials = (...args: Parameters<typeof saveCredentialsEffect>) => withLayer(saveCredentialsEffect(...args))
+const login = ({ onUrl, ...options }: Omit<LoginOptions, 'onUrl'> & { onUrl?: (message: string) => void } = {}) =>
+  withLayer(loginEffect({ ...options, ...(onUrl ? { onUrl: message => Effect.sync(() => onUrl(message)) } : {}) }))
+
 beforeEach(async () => {
+  vi.resetAllMocks()
   directory = await mkdtemp(join(tmpdir(), 'inalia-oauth-'))
-  vi.stubEnv('XDG_CONFIG_HOME', directory)
 })
 
 afterEach(async () => {
-  vi.unstubAllGlobals()
-  vi.unstubAllEnvs()
   await rm(directory, { recursive: true, force: true })
 })
 
-function json(data: unknown) {
-  return { ok: true, status: 200, json: async () => data }
-}
+const json = (data: unknown) => Effect.succeed({ ok: true, status: 200, data })
 
 function callbackRequest(url: URL) {
   get(url, response => response.resume()).on('error', () => {})
 }
 
-describe('oAuth client', () => {
+describe('OAuth client', () => {
   it('defaults to the hosted API origin', async () => {
     expect(normalizeEndpoint()).toBe('https://api.inalia.app')
-    const fetcher = vi.fn().mockResolvedValue({ ok: false, status: 503 })
-    vi.stubGlobal('fetch', fetcher)
+    request.mockReturnValue(Effect.succeed({ ok: false, status: 503, data: undefined }))
     await expect(login({ open: false })).rejects.toThrow('HTTP 503')
-    expect(fetcher).toHaveBeenCalledWith(
+    expect(request).toHaveBeenCalledWith(
       'https://api.inalia.app/.well-known/oauth-authorization-server',
       expect.any(Object),
     )
@@ -62,8 +77,9 @@ describe('oAuth client', () => {
       expires_at: Date.now() + 3600000,
       scopes: ['slidev:read'],
     })
-    expect(credentialPath(endpoint)).toContain(directory)
-    expect((await stat(credentialPath(endpoint))).mode & 0o777).toBe(0o600)
+    const path = credentialPath(endpoint, directory)
+    expect(path).toContain(directory)
+    expect((await stat(path)).mode & 0o777).toBe(0o600)
     expect((await readCredentials(endpoint)).access_token).toBe('access')
     await expect(readCredentials('https://other.example')).rejects.toThrow('Sign in first')
   })
@@ -77,7 +93,7 @@ describe('oAuth client', () => {
       expires_at: Date.now() + 3600000,
       scopes: ['slidev:read'],
     })
-    await writeFile(credentialPath(endpoint), JSON.stringify({
+    await writeFile(credentialPath(endpoint, directory), JSON.stringify({
       endpoint,
       client_id: 'client',
       access_token: 'access',
@@ -87,23 +103,22 @@ describe('oAuth client', () => {
   })
 
   it('completes public-client PKCE login without storing the verifier or a client secret', async () => {
-    const fetcher = vi.fn()
-      .mockResolvedValueOnce(json({
+    request
+      .mockReturnValueOnce(json({
         issuer: endpoint,
         authorization_endpoint: `${endpoint}/authorize`,
         token_endpoint: `${endpoint}/token`,
         registration_endpoint: `${endpoint}/register`,
         code_challenge_methods_supported: ['S256'],
       }))
-      .mockResolvedValueOnce(json({ client_id: 'public-client', token_endpoint_auth_method: 'none' }))
-      .mockResolvedValueOnce(json({
+      .mockReturnValueOnce(json({ client_id: 'public-client', token_endpoint_auth_method: 'none' }))
+      .mockReturnValueOnce(json({
         access_token: 'access',
         refresh_token: 'refresh',
         token_type: 'Bearer',
         expires_in: 3600,
         scope: 'slidev:read slidev:present',
       }))
-    vi.stubGlobal('fetch', fetcher)
     let authorization: URL
     await login({ endpoint, open: false, onUrl: (message: string) => {
       authorization = new URL(message.split('\n')[1])
@@ -120,24 +135,24 @@ describe('oAuth client', () => {
     } })
     expect(authorization!.searchParams.get('code_challenge_method')).toBe('S256')
     expect(authorization!.searchParams.get('scope')).toBe('slidev:read slidev:present')
-    const exchange = fetcher.mock.calls[2][1].body as URLSearchParams
+    const exchange = request.mock.calls[2][1]?.body as URLSearchParams
     expect(exchange.get('client_secret')).toBeNull()
     expect(pkceChallenge(exchange.get('code_verifier')!)).toBe(authorization!.searchParams.get('code_challenge'))
-    const stored = await readFile(credentialPath(endpoint), 'utf8')
+    const stored = await readFile(credentialPath(endpoint, directory), 'utf8')
     expect(stored).not.toContain('code_verifier')
     expect(stored).not.toContain('client_secret')
   })
 
   it('reports denied consent without saving credentials', async () => {
-    vi.stubGlobal('fetch', vi.fn()
-      .mockResolvedValueOnce(json({
+    request
+      .mockReturnValueOnce(json({
         issuer: endpoint,
         authorization_endpoint: `${endpoint}/authorize`,
         token_endpoint: `${endpoint}/token`,
         registration_endpoint: `${endpoint}/register`,
         code_challenge_methods_supported: ['S256'],
       }))
-      .mockResolvedValueOnce(json({ client_id: 'public-client', token_endpoint_auth_method: 'none' })))
+      .mockReturnValueOnce(json({ client_id: 'public-client', token_endpoint_auth_method: 'none' }))
     await expect(login({ endpoint, open: false, onUrl: (message: string) => {
       const authorization = new URL(message.split('\n')[1])
       const callback = new URL(authorization.searchParams.get('redirect_uri')!)
@@ -157,16 +172,15 @@ describe('oAuth client', () => {
       expires_at: 0,
       scopes: ['slidev:read'],
     })
-    const fetcher = vi.fn().mockResolvedValue(json({
+    request.mockReturnValue(json({
       access_token: 'new-access',
       refresh_token: 'new-refresh',
       token_type: 'Bearer',
       expires_in: 3600,
       scope: 'slidev:read',
     }))
-    vi.stubGlobal('fetch', fetcher)
     expect(await Promise.all([accessToken(endpoint), accessToken(endpoint)])).toEqual(['new-access', 'new-access'])
-    expect(fetcher).toHaveBeenCalledTimes(1)
+    expect(request).toHaveBeenCalledTimes(1)
     expect((await readCredentials(endpoint)).refresh_token).toBe('new-refresh')
   })
 
@@ -179,7 +193,7 @@ describe('oAuth client', () => {
       expires_at: Date.now() + 3600000,
       scopes: ['slidev:read'],
     })
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok }))
+    request.mockReturnValue(Effect.succeed({ ok, status: ok ? 200 : 500, data: undefined }))
     if (ok)
       await logout(endpoint)
     else
@@ -196,13 +210,13 @@ describe('oAuth client', () => {
       expires_at: 0,
       scopes: ['slidev:read', 'slidev:present'],
     })
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json({
+    request.mockReturnValue(json({
       access_token: 'new-access',
       refresh_token: 'new-refresh',
       token_type: 'Bearer',
       expires_in: 3600,
       scope: 'slidev:read',
-    })))
+    }))
     await expect(accessToken(endpoint)).rejects.toThrow('permissions')
     expect((await readCredentials(endpoint)).access_token).toBe('expired')
   })
