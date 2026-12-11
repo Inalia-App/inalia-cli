@@ -8,6 +8,7 @@ import * as p from '@clack/prompts'
 import { Context, Effect, Exit, Layer } from 'effect'
 import { addDependency } from 'nypm'
 import { CliError } from './errors'
+import { RequestTracing, RequestTracingLive } from './telemetry/tracing'
 
 // Native APIs and third-party SDKs stop here; application code composes Effects.
 export class Env extends Context.Service<Env, {
@@ -59,25 +60,42 @@ export class Http extends Context.Service<Http, {
   request: (url: string, options?: RequestInit & { timeout?: number, json?: boolean }) => Effect.Effect<HttpResponse, CliError>
 }>()('inalia/Http') {}
 
-export const HttpLive = Layer.succeed(Http, {
-  request: (url, { timeout = 15000, json = true, ...options } = {}) => Effect.tryPromise({
-    try: async (signal) => {
-      const response = await fetch(url, {
-        ...options,
-        headers: { Accept: 'application/json', ...options.headers },
-        redirect: 'error',
-        signal: AbortSignal.any([signal, AbortSignal.timeout(timeout), ...(options.signal ? [options.signal] : [])]),
-      })
-      try {
-        return { ok: response.ok, status: response.status, data: response.ok && json ? await response.json() as unknown : undefined }
-      }
-      finally {
-        await response.body?.cancel().catch(() => {})
-      }
-    },
-    catch: cause => new CliError('Could not reach Inalia. Check your connection and server configuration.', 'connection', cause),
-  }),
-})
+export const HttpLive = Layer.effect(Http, Effect.gen(function* () {
+  const tracing = yield* RequestTracing
+  return {
+    request: (url, { timeout = 15000, json = true, ...options } = {}) => Effect.tryPromise({
+      try: async (signal) => {
+        const trace = tracing.start(url, options.method || 'GET')
+        let status: number | undefined
+        try {
+          const headers = new Headers(options.headers)
+          if (!headers.has('Accept'))
+            headers.set('Accept', 'application/json')
+          for (const [key, value] of Object.entries(trace?.headers ?? {}))
+            headers.set(key, value)
+          const response = await fetch(url, {
+            ...options,
+            headers,
+            redirect: 'error',
+            signal: AbortSignal.any([signal, AbortSignal.timeout(timeout), ...(options.signal ? [options.signal] : [])]),
+          })
+          status = response.status
+          try {
+            return { ok: response.ok, status: response.status, data: response.ok && json ? await response.json() as unknown : undefined }
+          }
+          finally {
+            await response.body?.cancel().catch(() => {})
+          }
+        }
+        finally {
+          try { trace?.end(status) }
+          catch {} // Optional tracing must not change the result of an API request.
+        }
+      },
+      catch: cause => new CliError('Could not reach Inalia. Check your connection and server configuration.', 'connection', cause),
+    }),
+  } satisfies typeof Http.Service
+}))
 
 export class Terminal extends Context.Service<Terminal, {
   info: (message: string) => Effect.Effect<void>
@@ -126,7 +144,7 @@ export const DependenciesLive = Layer.succeed(Dependencies, {
   }).pipe(Effect.asVoid, Effect.uninterruptible),
 })
 
-export const ServicesLive = Layer.mergeAll(EnvLive, FilesLive, HttpLive, TerminalLive, DependenciesLive)
+export const ServicesLive = Layer.mergeAll(EnvLive, FilesLive, HttpLive, TerminalLive, DependenciesLive).pipe(Layer.provideMerge(RequestTracingLive))
 
 // Atomic writes are shared by credentials and preferences. The entire commit is
 // uninterruptible: once started it either finishes or removes its temporary file.

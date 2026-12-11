@@ -12,6 +12,7 @@ import { TelemetryDestinations } from './destinations'
 import { TelemetryIdentity } from './identity'
 import { TelemetryPreferences } from './preferences'
 import { TelemetryProviders } from './providers'
+import { RequestTracing } from './tracing'
 
 export interface Telemetry {
   identify: (connection?: Connection) => Effect.Effect<void>
@@ -33,6 +34,9 @@ export const startTelemetry = Effect.fn('telemetry.start')(function* (command: C
     const providersService = yield* TelemetryProviders
     const identity = yield* TelemetryIdentity
     const providers = yield* providersService.create(settings, `cli:${preference.installationId}`, command)
+    const tracing = yield* RequestTracing
+    const unregister = providers.errors?.traceRequest ? tracing.register(providers.errors.traceRequest) : () => {}
+    yield* Effect.addFinalizer(() => Effect.sync(unregister))
     const started = performance.now()
     const common: EventProperties = {
       source: 'cli', cli_version: packageJSON.version, node_version: process.versions.node,
@@ -54,6 +58,7 @@ export const startTelemetry = Effect.fn('telemetry.start')(function* (command: C
         if (finished)
           return Effect.void
         finished = true
+        unregister()
         const category = error === undefined ? undefined : errorCategory(error)
         return Effect.gen(function* () {
           yield* Effect.suspend(() => providers.analytics?.capture('cli_command_finished', {
@@ -75,7 +80,7 @@ export class TelemetryService extends Context.Service<TelemetryService, {
 }>()('inalia/TelemetryService') {}
 
 export const TelemetryServiceLive = Layer.effect(TelemetryService, Effect.gen(function* () {
-  const context = yield* Effect.context<TelemetryDestinations | TelemetryPreferences | TelemetryProviders | TelemetryIdentity>()
+  const context = yield* Effect.context<TelemetryDestinations | TelemetryPreferences | TelemetryProviders | TelemetryIdentity | RequestTracing>()
   return {
     start: command => startTelemetry(command).pipe(Effect.provideContext(context)),
   }
