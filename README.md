@@ -17,7 +17,7 @@ The CLI signs you in, lets you choose a talk, installs `slidev-addon-inalia`, an
 
 ## Official Documentation
 
-Documentation is maintained in [Inalia-App/inalia.app](https://github.com/Inalia-App/inalia.app) and published on the [official documentation site](https://docs.inalia.app/slidev-addon-inalia).
+Documentation is published on the [official documentation site](https://docs.inalia.app/slidev-addon-inalia).
 
 ## License
 
