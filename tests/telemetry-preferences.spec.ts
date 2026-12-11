@@ -41,7 +41,10 @@ describe('telemetry preferences', () => {
     expect((await consent(true)).enabled).toBe(enabled)
     expect((await consent(true)).enabled).toBe(enabled)
     expect(confirm).toHaveBeenCalledTimes(1)
-    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ initialValue: false }))
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({
+      initialValue: false,
+      message: 'Help improve Inalia by sharing CLI and Slidev addon usage statistics and unexpected error reports? Authenticated usage is linked to your Inalia account.',
+    }))
     const stored = await readPreference()
     expect(stored?.installationId).toEqual(enabled ? expect.any(String) : undefined)
     expect((await stat(await configPath())).mode & 0o777).toBe(0o600)
