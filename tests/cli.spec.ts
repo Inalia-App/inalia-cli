@@ -24,7 +24,7 @@ beforeAll(async () => {
 }, 30000)
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), 'inalia-cli-'))
-  env = { ...process.env, XDG_CONFIG_HOME: join(directory, 'config'), DO_NOT_TRACK: '1', VITE_INALIA_API_KEY: '', INALIA_ENDPOINT: 'https://inalia.example' }
+  env = { ...process.env, XDG_CONFIG_HOME: join(directory, 'config'), DO_NOT_TRACK: '1', VITE_INALIA_API_KEY: '', INALIA_ENDPOINT: 'https://inalia.example', INALIA_OAUTH_ENDPOINT: 'https://oauth.example' }
 })
 afterEach(async () => { await rm(directory, { recursive: true, force: true }) })
 
@@ -105,6 +105,7 @@ describe('built CLI', () => {
         throw new Error('Missing local server address')
       const endpoint = `http://127.0.0.1:${address.port}`
       env.INALIA_ENDPOINT = endpoint
+      env.INALIA_OAUTH_ENDPOINT = endpoint
       const key = createHash('sha256').update(endpoint).digest('hex')
       const path = join(env.XDG_CONFIG_HOME!, 'inalia/slidev', `${key}.json`)
       await mkdir(dirname(path), { recursive: true, mode: 0o700 })
@@ -142,7 +143,8 @@ describe('built CLI', () => {
       const address = server.address()
       if (!address || typeof address === 'string')
         throw new Error('Missing local server address')
-      child = spawn(process.execPath, [entry, 'auth', 'login', '--no-open'], { cwd: directory, env: { ...env, INALIA_ENDPOINT: `http://127.0.0.1:${address.port}` }, stdio: ['ignore', 'pipe', 'pipe'] })
+      const origin = `http://127.0.0.1:${address.port}`
+      child = spawn(process.execPath, [entry, 'auth', 'login', '--no-open'], { cwd: directory, env: { ...env, INALIA_ENDPOINT: origin, INALIA_OAUTH_ENDPOINT: origin }, stdio: ['ignore', 'pipe', 'pipe'] })
       const exit = new Promise<number | null>((resolve, reject) => {
         child!.once('error', reject)
         child!.once('exit', resolve)

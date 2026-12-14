@@ -15,7 +15,7 @@ const endpoint = 'https://inalia.example'
 let directory: string
 
 const storeLayer = () => {
-  const env = envLayer({ XDG_CONFIG_HOME: directory })
+  const env = envLayer({ XDG_CONFIG_HOME: directory, INALIA_OAUTH_ENDPOINT: endpoint })
   return Layer.mergeAll(env, OAuthStoreLive.pipe(Layer.provide(Layer.mergeAll(FilesLive, env))))
 }
 

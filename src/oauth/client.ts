@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import { dirname } from 'node:path'
 import { Clock, Context, Deferred, Effect, Layer, Schema } from 'effect'
 import { CliError, hasCode } from '../errors'
-import { Files, Http, Terminal } from '../services'
+import { Env, Files, Http, Terminal } from '../services'
 import { oauthPage } from './page'
 import { endpointEffect, normalizeEndpoint, OAuthStore } from './store'
 
@@ -44,6 +44,11 @@ export const PRESENT_SCOPE = 'slidev:present'
 export function pkceChallenge(verifier: string): string {
   return createHash('sha256').update(verifier).digest('base64url')
 }
+
+const oauthEndpoint = Effect.gen(function* () {
+  const env = yield* Env
+  return yield* endpointEffect(env.get('INALIA_OAUTH_ENDPOINT')?.trim() || 'https://oauth.inalia.app')
+})
 
 export function trustedUrl(value: string, endpoint: string): string {
   try {
@@ -89,15 +94,16 @@ export const login = (options: LoginOptions = {}) => Effect.scoped(Effect.gen(fu
   const { open = true, readOnly = false, onUrl } = options
   endpoint = yield* endpointEffect(endpoint)
   const terminal = yield* Terminal
-  const metadata = yield* jsonRequest(`${endpoint}/.well-known/oauth-authorization-server`).pipe(
+  const issuer = yield* oauthEndpoint
+  const metadata = yield* jsonRequest(`${issuer}/.well-known/oauth-authorization-server`).pipe(
     Effect.flatMap(Schema.decodeUnknownEffect(AuthorizationMetadata)),
     Effect.mapError(error => error instanceof CliError ? error : new CliError('Invalid Inalia OAuth metadata. PKCE S256 is required.', 'authentication')),
   )
-  if (metadata.issuer !== endpoint && metadata.issuer !== `${endpoint}/`)
+  if (metadata.issuer !== issuer && metadata.issuer !== `${issuer}/`)
     return yield* Effect.fail(new CliError('Unexpected OAuth issuer.', 'authentication'))
   const authorizationEndpoint = yield* trusted(metadata.authorization_endpoint, endpoint)
-  const tokenEndpoint = yield* trusted(metadata.token_endpoint, endpoint)
-  const registrationEndpoint = yield* trusted(metadata.registration_endpoint, endpoint)
+  const tokenEndpoint = yield* trusted(metadata.token_endpoint, issuer)
+  const registrationEndpoint = yield* trusted(metadata.registration_endpoint, issuer)
   if (!metadata.code_challenge_methods_supported.includes('S256'))
     return yield* Effect.fail(new CliError('Inalia must support PKCE S256.', 'authentication'))
 
@@ -220,7 +226,8 @@ export const accessToken = Effect.fn('oauth.accessToken')(function* (endpoint: s
     // Aborting after the server rotates but before saving would lose the session.
     // The HTTP adapter still enforces its 15-second deadline.
     return yield* Effect.uninterruptible(Effect.gen(function* () {
-      const data = yield* jsonRequest(yield* trusted(current.token_endpoint, endpoint), {
+      const issuer = yield* oauthEndpoint
+      const data = yield* jsonRequest(yield* trusted(current.token_endpoint, issuer), {
         method: 'POST',
         body: new URLSearchParams({ grant_type: 'refresh_token', client_id: current.client_id, refresh_token: current.refresh_token }),
       })
@@ -257,7 +264,7 @@ export class OAuth extends Context.Service<OAuth, {
 }>()('inalia/OAuth') {}
 
 export const OAuthLive = Layer.effect(OAuth, Effect.gen(function* () {
-  const context = yield* Effect.context<Files | Http | Terminal | OAuthStore>()
+  const context = yield* Effect.context<Env | Files | Http | Terminal | OAuthStore>()
   return {
     login: options => login(options).pipe(Effect.provideContext(context)),
     accessToken: endpoint => accessToken(endpoint).pipe(Effect.provideContext(context)),

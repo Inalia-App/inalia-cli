@@ -13,9 +13,14 @@ import { envLayer, run } from './effect'
 const endpoint = 'https://inalia.example'
 const request = vi.fn<typeof Http.Service.request>()
 let directory: string
+let oauthEndpoint: string | undefined
+const origins = [
+  [endpoint, 'https://oauth.example'],
+  ['https://api.inalia.app', 'https://oauth.inalia.app'],
+] as const
 
 const testLayer = () => {
-  const env = envLayer({ XDG_CONFIG_HOME: directory })
+  const env = envLayer({ XDG_CONFIG_HOME: directory, INALIA_OAUTH_ENDPOINT: oauthEndpoint })
   const store = OAuthStoreLive.pipe(Layer.provide(Layer.mergeAll(FilesLive, env)))
   return Layer.mergeAll(env, store, Layer.succeed(Http, { request }))
 }
@@ -32,6 +37,7 @@ const login = ({ onUrl, ...options }: Omit<LoginOptions, 'onUrl'> & { onUrl?: (m
 
 beforeEach(async () => {
   vi.resetAllMocks()
+  oauthEndpoint = endpoint
   directory = await mkdtemp(join(tmpdir(), 'inalia-oauth-'))
 })
 
@@ -46,12 +52,13 @@ function callbackRequest(url: URL) {
 }
 
 describe('OAuth client', () => {
-  it('defaults to the hosted API origin', async () => {
+  it('discovers hosted OAuth separately from the API origin', async () => {
+    oauthEndpoint = undefined
     expect(normalizeEndpoint()).toBe('https://api.inalia.app')
     request.mockReturnValue(Effect.succeed({ ok: false, status: 503, data: undefined }))
     await expect(login({ open: false })).rejects.toThrow('HTTP 503')
     expect(request).toHaveBeenCalledWith(
-      'https://api.inalia.app/.well-known/oauth-authorization-server',
+      'https://oauth.inalia.app/.well-known/oauth-authorization-server',
       expect.any(Object),
     )
   })
@@ -102,13 +109,14 @@ describe('OAuth client', () => {
     await expect(readCredentials(endpoint)).rejects.toThrow('npx inalia auth login')
   })
 
-  it('completes public-client PKCE login without storing the verifier or a client secret', async () => {
+  it.each(origins)('completes public-client PKCE login for %s without storing the verifier or a client secret', async (endpoint, issuer) => {
+    oauthEndpoint = issuer
     request
       .mockReturnValueOnce(json({
-        issuer: endpoint,
+        issuer,
         authorization_endpoint: `${endpoint}/authorize`,
-        token_endpoint: `${endpoint}/token`,
-        registration_endpoint: `${endpoint}/register`,
+        token_endpoint: `${issuer}/token`,
+        registration_endpoint: `${issuer}/register`,
         code_challenge_methods_supported: ['S256'],
       }))
       .mockReturnValueOnce(json({ client_id: 'public-client', token_endpoint_auth_method: 'none' }))
@@ -133,6 +141,9 @@ describe('OAuth client', () => {
         response.once('end', () => callbackRequest(callback))
       }).on('error', () => {})
     } })
+    expect(authorization!.origin).toBe(endpoint)
+    expect(request.mock.calls[1][0]).toBe(`${issuer}/register`)
+    expect(request.mock.calls[2][0]).toBe(`${issuer}/token`)
     expect(authorization!.searchParams.get('code_challenge_method')).toBe('S256')
     expect(authorization!.searchParams.get('scope')).toBe('slidev:read slidev:present')
     const exchange = request.mock.calls[2][1]?.body as URLSearchParams
@@ -163,12 +174,13 @@ describe('OAuth client', () => {
     await expect(readCredentials(endpoint)).rejects.toThrow('Sign in first')
   })
 
-  it('refreshes expired credentials once across concurrent requests and persists rotation', async () => {
+  it.each(origins)('refreshes expired credentials once across concurrent requests for %s and persists rotation', async (endpoint, issuer) => {
+    oauthEndpoint = issuer
     await saveCredentials(endpoint, {
       client_id: 'client',
       access_token: 'expired',
       refresh_token: 'old-refresh',
-      token_endpoint: `${endpoint}/token`,
+      token_endpoint: `${issuer}/token`,
       expires_at: 0,
       scopes: ['slidev:read'],
     })
