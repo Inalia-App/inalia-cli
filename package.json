@@ -1,6 +1,6 @@
 {
   "name": "inalia",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "private": false,
   "description": "The Inalia CLI to use and set up slidev-addon-inalia",
   "license": "MIT",
