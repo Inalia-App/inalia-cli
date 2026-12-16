@@ -19,8 +19,8 @@ describe('Effect service boundaries', () => {
       const started = yield* Deferred.make<void>()
       let complete!: () => void
       let completed = false
-      vi.mocked(addDependency).mockImplementationOnce(() => new Promise<void>((resolve) => {
-        complete = () => { completed = true; resolve() }
+      vi.mocked(addDependency).mockImplementationOnce(() => new Promise((resolve) => {
+        complete = () => { completed = true; resolve({}) }
         Deferred.doneUnsafe(started, Effect.void)
       }))
       const dependencies = yield* Dependencies
