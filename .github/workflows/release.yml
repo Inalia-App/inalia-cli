@@ -59,8 +59,8 @@ jobs:
         run: |
           test -n "$SENTRY_AUTH_TOKEN" && test -n "$SENTRY_ORG" && test -n "$SENTRY_PROJECT" || { echo 'Configure SENTRY_AUTH_TOKEN, SENTRY_ORG, and SENTRY_PROJECT for CLI source maps.'; exit 1; }
           export SENTRY_RELEASE="inalia@$(node -p 'require("./package.json").version')"
-          pnpm exec sentry-cli sourcemaps inject dist
-          pnpm exec sentry-cli sourcemaps upload --release "$SENTRY_RELEASE" --url-prefix '~/dist' dist
+          pnpm exec sentry sourcemap inject ./dist
+          pnpm exec sentry sourcemap upload ./dist --release "$SENTRY_RELEASE" --url-prefix '~/dist/'
 
       - name: Publish to npm
         run: pnpm publish --ignore-scripts --access public --no-git-checks --provenance
